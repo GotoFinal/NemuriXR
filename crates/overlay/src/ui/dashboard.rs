@@ -9,7 +9,7 @@
 //  - the status bar (bottom): engine link, VRChat world, phase, clock, close.
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind};
 use egui_phosphor::regular as icons;
-use nemurixr_core::config::{Config, PerformanceLevel, ProfileIcon, Sensitivity};
+use nemurixr_core::config::{Config, PerformanceLevel, ProfileIcon, Sensitivity, SleepAutoReplyConfig};
 use nemurixr_core::perf::PerfApplied;
 use nemurixr_core::{SleepPhase, State};
 
@@ -337,12 +337,46 @@ fn perf_tile_text(applied: &PerfApplied, error: Option<&str>, asleep: &Performan
     (value, detail)
 }
 
+/// The VRChat-status tile: your current status (read-only) and what the sleep
+/// automations will do. Value + detail.
+fn social_tile_text(status: Option<&str>, description: Option<&str>, reply: &SleepAutoReplyConfig, phase: SleepPhase) -> (String, String) {
+    let label = match status {
+        Some("join me") => "Join Me",
+        Some("active") => "Active",
+        Some("ask me") => "Ask Me",
+        Some("busy") => "Busy",
+        Some("offline") => "Offline",
+        Some(other) => other,
+        None => "Unknown",
+    };
+    let value = match description.filter(|d| !d.is_empty()) {
+        Some(d) => format!("{label} · {d}"),
+        None => label.to_string(),
+    };
+    let what = match (reply.reply_to_invites, reply.reply_to_requests) {
+        (true, true) => "invites & requests",
+        (true, false) => "invites",
+        (false, true) => "invite requests",
+        (false, false) => "",
+    };
+    let detail = if !reply.enabled || what.is_empty() {
+        "Auto-reply off".to_string()
+    } else if reply.active_in(phase) {
+        format!("Auto-replying to {what}")
+    } else {
+        format!("Auto-reply to {what} while asleep")
+    };
+    (value, detail)
+}
+
 fn status_grid(ui: &mut egui::Ui, state: &State, cfg: &Config) {
     let gap = 10.0;
-    // Two rows (three with Performance on) sharing whatever height the page has
-    // left (the Tonight row above may or may not be there).
+    // Two rows (three with Performance or the sleep status / auto-reply on)
+    // sharing whatever height the page has left (the Tonight row above may or
+    // may not be there).
     let show_perf = cfg.performance.enabled || state.performance.error.is_some();
-    let rows = if show_perf { 3.0 } else { 2.0 };
+    let show_social = cfg.vrchat.sleep_status.enabled || cfg.vrchat.sleep_auto_reply.enabled;
+    let rows = if show_perf || show_social { 3.0 } else { 2.0 };
     let tile_h = ((ui.available_height() - gap * (rows - 1.0)) / rows).clamp(62.0, 80.0);
     let size = egui::vec2((ui.available_width() - gap) / 2.0, tile_h);
 
@@ -394,12 +428,29 @@ fn status_grid(ui: &mut egui::Ui, state: &State, cfg: &Config) {
         w::status_tile(ui, size, icons::PERSON_SIMPLE_TAI_CHI, "Sleep detection", &det_value, &det_detail, s.detection_enabled.then_some(theme::PRIMARY));
         w::status_tile(ui, size, icons::SUN_DIM, "Headset", &hmd_value, &hmd_detail, hmd_accent);
     });
-    if show_perf {
-        let perf = &state.performance;
-        let (value, detail) = perf_tile_text(&perf.applied, perf.error.as_deref(), &cfg.performance.on_sleep);
-        let accent = if perf.error.is_some() { Some(theme::WARN) } else { Some(theme::PRIMARY) };
-        let wide = egui::vec2(ui.available_width(), tile_h);
-        w::status_tile(ui, wide, icons::GAUGE, "Performance", &value, &detail, accent);
+    // The third row: Performance and/or VRChat status, side by side when both.
+    if show_perf || show_social {
+        let both = show_perf && show_social;
+        let tile = if both { size } else { egui::vec2(ui.available_width(), tile_h) };
+        ui.horizontal(|ui| {
+            if show_perf {
+                let perf = &state.performance;
+                let (value, detail) = perf_tile_text(&perf.applied, perf.error.as_deref(), &cfg.performance.on_sleep);
+                let accent = if perf.error.is_some() { Some(theme::WARN) } else { Some(theme::PRIMARY) };
+                w::status_tile(ui, tile, icons::GAUGE, "Performance", &value, &detail, accent);
+            }
+            if show_social {
+                let reply = &cfg.vrchat.sleep_auto_reply;
+                let (value, detail) = social_tile_text(
+                    state.vrchat_status.as_deref(),
+                    state.vrchat_status_description.as_deref(),
+                    reply,
+                    state.sleep_phase,
+                );
+                let accent = reply.active_in(state.sleep_phase).then_some(theme::DUSK);
+                w::status_tile(ui, tile, icons::CHAT_CIRCLE_DOTS, "VRChat status", &value, &detail, accent);
+            }
+        });
     }
 }
 
@@ -689,5 +740,19 @@ mod tests {
         assert_eq!(v, "Now 50% res");
         assert_eq!(d, "vrctl not found");
         assert_eq!(perf_tile_text(&none, None, &PerformanceLevel::default()).1, "No changes while asleep");
+    }
+
+    #[test]
+    fn social_tile_reads_naturally() {
+        let mut reply = SleepAutoReplyConfig { enabled: true, ..Default::default() };
+        let (v, d) = social_tile_text(Some("busy"), Some("Sleeping zzz"), &reply, SleepPhase::Sleep);
+        assert_eq!(v, "Busy · Sleeping zzz");
+        assert_eq!(d, "Auto-replying to invites & requests");
+        reply.reply_to_invites = false;
+        let (v, d) = social_tile_text(Some("ask me"), Some(""), &reply, SleepPhase::Awake);
+        assert_eq!(v, "Ask Me");
+        assert_eq!(d, "Auto-reply to invite requests while asleep");
+        reply.enabled = false;
+        assert_eq!(social_tile_text(None, None, &reply, SleepPhase::Sleep), ("Unknown".into(), "Auto-reply off".into()));
     }
 }
