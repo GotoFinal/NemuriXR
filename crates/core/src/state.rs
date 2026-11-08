@@ -3,6 +3,7 @@
 // `Config`, which is the persisted settings both sides edit.
 use serde::{Deserialize, Serialize};
 
+use crate::config::ReplyTarget;
 use crate::perf::PerfApplied;
 
 /// The sleep state machine: Awake → Prepare → Sleep (and back to Awake).
@@ -82,6 +83,24 @@ pub struct State {
     /// Per-phase performance (vrctl): what's currently applied, and the last
     /// problem running vrctl, if any.
     pub performance: PerformanceState,
+    /// Automatic replies / accepts that went out WITHOUT their message because
+    /// the slot no longer said the configured text and couldn't be repaired
+    /// (one per reply type; cleared by its next reply with the message, a
+    /// check that finds a slot for it, or signing out).
+    pub vrchat_reply_warnings: Vec<ReplyWarning>,
+}
+
+/// Why an automatic reply went out without its message (see
+/// `State::vrchat_reply_warnings`).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ReplyWarning {
+    pub target: ReplyTarget,
+    /// What happened, for the UI.
+    pub message: String,
+    /// When it happened (Unix seconds).
+    pub at: u64,
+    /// When a slot of that type can next be edited (Unix seconds), if known.
+    pub slot_free_at: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

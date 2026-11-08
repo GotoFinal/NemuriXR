@@ -46,7 +46,7 @@ function nightOf(cfg: Config): NightSettings {
  * count for matching nor get clobbered on apply: calibrated sleep poses +
  * tolerance, the VRChat log dir, the OSC connection, the vrctl path (and all of
  * Performance, or Sleep Status + Sleep Auto-Reply, for profiles saved before
- * those existed). Mirrors
+ * those existed; and a missing reply text for the same slot). Mirrors
  * `NightSettings::adopt_globals` in core — keep the two lists the same. */
 function adoptGlobals(s: NightSettings, cfg: Config) {
   s.sleep.detection_poses = clone(cfg.sleep.detection_poses);
@@ -62,6 +62,19 @@ function adoptGlobals(s: NightSettings, cfg: Config) {
     s.vrchat.sleep_auto_reply = clone(cfg.vrchat.sleep_auto_reply);
     s.includes_sleep_social = true;
   }
+  // Profiles saved before the reply texts existed have none: for the slot they
+  // share with the live settings, the live text is the one that slot is meant
+  // to say (another slot keeps "no text": sent as it is).
+  const ar = s.vrchat.sleep_auto_reply;
+  const liveAr = cfg.vrchat.sleep_auto_reply;
+  if (!ar.invite_reply_text && ar.invite_reply_slot === liveAr.invite_reply_slot) ar.invite_reply_text = liveAr.invite_reply_text;
+  if (!ar.request_reply_text && ar.request_reply_slot === liveAr.request_reply_slot)
+    ar.request_reply_text = liveAr.request_reply_text;
+  const aa = s.vrchat.auto_accept;
+  if (!aa.decline_message_text && aa.decline_message_slot === cfg.vrchat.auto_accept.decline_message_slot)
+    aa.decline_message_text = cfg.vrchat.auto_accept.decline_message_text;
+  if (!aa.invite_message_text && aa.invite_message_slot === cfg.vrchat.auto_accept.invite_message_slot)
+    aa.invite_message_text = cfg.vrchat.auto_accept.invite_message_text;
 }
 
 export function profileMatches(p: NightProfile, cfg: Config): boolean {

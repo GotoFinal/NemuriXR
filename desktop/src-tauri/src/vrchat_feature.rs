@@ -5,7 +5,10 @@
 // Anti-spam by design: we do NOT poll the VRChat API for state. Invite requests
 // arrive in real time over the pipeline websocket; the current world / instance /
 // player count come from the log watcher. The only API calls are the actions
-// themselves (invite, respond, hide notification, set status), each rate-limited.
+// themselves (invite, respond, hide notification, set status), each rate-limited,
+// plus, before a reply / accept with a message, loading that message type's list
+// (cached 5 min) and repairing the slot if its text changed; when it can't be,
+// the reply goes out without a message (see `vrchat_reply_slot`).
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,9 +18,11 @@ use tungstenite::http::header::USER_AGENT;
 use tungstenite::http::HeaderValue;
 use tungstenite::Message;
 
-use nemurixr_core::config::VrcStatus;
+use nemurixr_core::config::{ReplySlotConfig, VrcStatus};
+use nemurixr_core::state::ReplyWarning;
 
-use crate::vrchat_api::SharedApi;
+use crate::vrchat_api::{Api, SharedApi};
+use crate::vrchat_reply_slot::{self as reply_slot, NoSlot, Others, Plan};
 use crate::vrchat_sleep::{
     admit, decide, player_count_status, Handled, InviteAction, InviteCtx, NotifKind, Observed, StatusController,
     StatusInputs, StatusPush,
@@ -205,7 +210,7 @@ fn respond(
 ) {
     // Decide against a quick snapshot, then drop the engine lock before any
     // network call.
-    let action = {
+    let (action, others) = {
         let g = engine.lock().unwrap();
         let ctx = InviteCtx {
             phase: g.state.sleep_phase,
@@ -214,7 +219,14 @@ fn respond(
             auto_accept: &g.config.vrchat.auto_accept,
             auto_reply: &g.config.vrchat.sleep_auto_reply,
         };
-        decide(kind, sender, &ctx)
+        let action = decide(kind, sender, &ctx);
+        // The other replies sharing this reply's slots, which it must leave alone.
+        let others = match &action {
+            InviteAction::SleepReply(r) | InviteAction::Decline(r) => Others::of(&g.config.vrchat, r.target),
+            InviteAction::Accept { message: Some(r), .. } => Others::of(&g.config.vrchat, r.target),
+            _ => Others::default(),
+        };
+        (action, others)
     };
     let action = admit(handled, notif_id, sender, action, Instant::now());
     let what = match kind {
@@ -223,31 +235,51 @@ fn respond(
     };
 
     // Do the network action, then drop the api lock before touching the engine.
+    // `slotted`: for an action that went out and was meant to carry a message,
+    // whether it did — `Some(why)` when it went out without one.
+    let mut slotted: Option<(ReplySlotConfig, Option<NoSlot>, String)> = None;
     let notice = {
         let mut a = api.lock().unwrap();
         match action {
-            InviteAction::Accept { instance, message_slot } => {
-                if a.invite_user(sender, &instance, message_slot) {
+            InviteAction::Accept { instance, message } => {
+                let (slot, why) = match &message {
+                    Some(want) => split(resolve_slot(&mut a, want, &others)),
+                    None => (None, None),
+                };
+                if a.invite_user(sender, &instance, slot) {
                     a.hide_notification(notif_id);
                     log::info!("auto-accepted invite request from {sender}");
-                    Some(format!("Accepted invite from {sender_name}"))
+                    let bare = why.is_some();
+                    if let Some(want) = message {
+                        let lead = format!("Accepted {sender_name}'s invite request without your invite message");
+                        slotted = Some((want, why, lead));
+                    }
+                    Some(if bare {
+                        format!("Accepted invite from {sender_name} (without your message)")
+                    } else {
+                        format!("Accepted invite from {sender_name}")
+                    })
                 } else {
                     None
                 }
             }
-            InviteAction::SleepReply { slot } => {
+            InviteAction::SleepReply(want) => {
+                let (slot, why) = split(resolve_slot(&mut a, &want, &others));
                 if a.respond_invite(notif_id, slot) {
                     a.hide_notification(notif_id);
-                    log::info!("sleep auto-reply sent to {sender}'s {what}");
+                    log::info!("sleep auto-reply sent to {sender}'s {what}{}", if slot.is_none() { " without a message" } else { "" });
+                    slotted = Some((want, why, format!("Replied to {sender_name}'s {what} without a message")));
                     Some(format!("Replied to {sender_name}'s {what} (asleep)"))
                 } else {
                     None
                 }
             }
-            InviteAction::Decline { slot } => {
+            InviteAction::Decline(want) => {
+                let (slot, why) = split(resolve_slot(&mut a, &want, &others));
                 if a.respond_invite(notif_id, slot) {
                     a.hide_notification(notif_id);
-                    log::info!("declined invite request from {sender} with a message");
+                    log::info!("declined invite request from {sender} {}", if slot.is_none() { "without a message" } else { "with a message" });
+                    slotted = Some((want, why, format!("Declined {sender_name}'s invite request without a message")));
                     Some(format!("Declined invite from {sender_name}"))
                 } else {
                     None
@@ -256,9 +288,55 @@ fn respond(
             InviteAction::Ignore => None,
         }
     };
-    if let Some(msg) = notice {
-        engine.lock().unwrap().notify(msg);
+    let mut g = engine.lock().unwrap();
+    match slotted {
+        // Went out without its message: say why, and when a slot frees up
+        // (replaces this reply type's previous warning). Signed out mid-way
+        // isn't a slot problem worth a warning.
+        Some((want, Some(why), lead)) if why != NoSlot::NotSignedIn => g.set_reply_warning(ReplyWarning {
+            target: want.target,
+            message: format!("{lead}: {}", why.describe(&want)),
+            at: reply_slot::unix_now(),
+            slot_free_at: why.editable_at().map(|t| reply_slot::unix_at(t, Instant::now())),
+        }),
+        // Went out with its message: whatever was wrong with its slot is fixed.
+        Some((want, None, _)) => g.clear_reply_warning(want.target),
+        _ => {}
     }
+    if let Some(msg) = notice {
+        g.notify(msg);
+    }
+}
+
+fn split(r: Result<u32, NoSlot>) -> (Option<u32>, Option<NoSlot>) {
+    match r {
+        Ok(slot) => (Some(slot), None),
+        Err(why) => (None, Some(why)),
+    }
+}
+
+/// The slot `want`'s message can go out with, once it's confirmed to say the
+/// configured text (repaired first if needed). `Err` = no such slot: like
+/// OyasumiVR, send without a message rather than with text you didn't choose.
+fn resolve_slot(a: &mut Api, want: &ReplySlotConfig, others: &Others) -> Result<u32, NoSlot> {
+    let ready = a.ensure_reply_slot(want, others).inspect_err(|why| {
+        log::warn!("{:?}: sending without a message (not unchecked text): {}", want.target, why.describe(want));
+    })?;
+    match ready.plan {
+        Plan::Unchecked { slot } => log::info!("{:?}: no text set; sending slot {} as it is", want.target, slot + 1),
+        Plan::UseMatching { slot } => {
+            log::info!("{:?}: slot {} no longer has the text; slot {} does", want.target, want.slot + 1, slot + 1)
+        }
+        Plan::RepairPreferred { slot } => log::info!("{:?}: slot {} had changed; wrote the text back", want.target, slot + 1),
+        Plan::WriteOther { slot } => log::info!(
+            "{:?}: slot {} had changed and can't be edited yet; wrote the text into slot {}",
+            want.target,
+            want.slot + 1,
+            slot + 1
+        ),
+        Plan::UsePreferred { .. } | Plan::Blocked { .. } => {}
+    }
+    Ok(ready.slot)
 }
 
 // ---- status automations (player count + sleep phase) -----------------------
@@ -285,6 +363,7 @@ fn spawn_status_automation(engine: Arc<Mutex<Engine>>, api: SharedApi) {
             if !logged_in {
                 if signed_in {
                     ctl.signed_out();
+                    engine.lock().unwrap().clear_reply_warnings();
                     signed_in = false;
                 }
                 continue;
@@ -377,6 +456,20 @@ mod tests {
         assert_eq!(status_notice(&p), "Status → Ask Me");
         let p = StatusPush { status: None, description: Some(String::new()) };
         assert_eq!(status_notice(&p), "Status description cleared");
+    }
+
+    #[test]
+    fn no_slot_means_sending_without_a_message_for_every_reason() {
+        assert_eq!(split(Ok(4)), (Some(4), None));
+        for why in [
+            NoSlot::Blocked { editable_at: None },
+            NoSlot::LoadFailed("VRChat returned 429 Too Many Requests".into()),
+            NoSlot::WriteFailed { slot: 2, error: "timeout".into() },
+            NoSlot::Rewritten { slot: 2, stored: "****".into() },
+            NoSlot::NotSignedIn,
+        ] {
+            assert_eq!(split(Err(why.clone())), (None, Some(why)));
+        }
     }
 
     #[test]

@@ -14,7 +14,10 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WindowEvent};
 
-use nemurixr_core::config::{AudioLevel, BrightnessLevel, OscMessage};
+use nemurixr_core::config::{
+    normalize_invite_message, AudioLevel, BrightnessLevel, OscMessage, ReplySlotConfig, ReplyTarget, MAX_MESSAGE_SLOT,
+};
+use nemurixr_core::state::ReplyWarning;
 use nemurixr_core::ipc::{self, Request, Response};
 use nemurixr_core::{Config, SleepPhase, SleepPosition, SleepTrigger, State};
 
@@ -33,6 +36,7 @@ mod update;
 mod vrchat;
 mod vrchat_api;
 mod vrchat_feature;
+mod vrchat_reply_slot;
 mod vrchat_sleep;
 
 use overlay_launcher::OverlayChild;
@@ -434,6 +438,21 @@ impl Engine {
         self.friends = friends;
     }
 
+    /// An automatic reply / accept went out without its message: show why (one
+    /// warning per reply type).
+    pub(crate) fn set_reply_warning(&mut self, w: ReplyWarning) {
+        self.state.vrchat_reply_warnings.retain(|x| x.target != w.target);
+        self.state.vrchat_reply_warnings.push(w);
+    }
+
+    pub(crate) fn clear_reply_warning(&mut self, target: ReplyTarget) {
+        self.state.vrchat_reply_warnings.retain(|x| x.target != target);
+    }
+
+    pub(crate) fn clear_reply_warnings(&mut self) {
+        self.state.vrchat_reply_warnings.clear();
+    }
+
     /// The cached friends list, if any (for the picker, without a fetch).
     pub(crate) fn friends_list(&self) -> Option<Vec<Friend>> {
         self.friends.clone()
@@ -577,9 +596,12 @@ async fn vrchat_logout(engine: tauri::State<'_, Shared>, vrc: tauri::State<'_, S
             a.logout();
             a.login_status()
         };
-        // Drop the cached friends list right away (the refresher would only
-        // notice within a minute).
-        engine.lock().unwrap().set_friends(None);
+        // Drop the cached friends list and reply warnings right away (the
+        // background loops would only notice within a minute). The message
+        // lists were dropped with the session.
+        let mut g = engine.lock().unwrap();
+        g.set_friends(None);
+        g.clear_reply_warnings();
         status
     })
     .await
@@ -661,14 +683,42 @@ async fn vrchat_refresh_friends(engine: tauri::State<'_, Shared>, vrc: tauri::St
     tauri::async_runtime::spawn_blocking(move || fetch_and_cache_friends(&e, &api)).await.map_err(|e| e.to_string())
 }
 
-/// Message templates for the picker. `kind` is "message" (accept) or
-/// "requestResponse" (decline).
+/// Message templates for the picker. `kind` is "message" (accept),
+/// "response" (invite replies) or "requestResponse" (request replies /
+/// decline). Cached for 5 min; `force` reloads (at most every 15 s).
 #[tauri::command]
-async fn vrchat_messages(vrc: tauri::State<'_, SharedApi>, kind: String) -> Result<Vec<InviteMessage>, String> {
+async fn vrchat_messages(vrc: tauri::State<'_, SharedApi>, kind: String, force: bool) -> Result<Vec<InviteMessage>, String> {
     let api = vrc.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || api.lock().unwrap().messages(&kind))
+    tauri::async_runtime::spawn_blocking(move || api.lock().unwrap().messages(&kind, force))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// One automatic reply's slot as the UI shows it: the text (normalized), the
+/// preferred slot and what it says as last seen, and what the next reply will
+/// do. `target` is "invite_reply" | "request_reply" | "decline" |
+/// "invite_message"; `slot` and `text` are the values being edited (they may
+/// not be saved yet). `force` = "Check now". A check that finds a slot for it clears that reply's warning.
+#[tauri::command]
+async fn vrchat_reply_check(
+    engine: tauri::State<'_, Shared>,
+    vrc: tauri::State<'_, SharedApi>,
+    target: String,
+    slot: u32,
+    text: String,
+    force: bool,
+) -> Result<vrchat_reply_slot::ReplyCheck, String> {
+    let target = ReplyTarget::from_name(&target).ok_or("Unknown reply")?;
+    let want = ReplySlotConfig { target, slot: slot.min(MAX_MESSAGE_SLOT), text: normalize_invite_message(&text), in_use: true };
+    let others = vrchat_reply_slot::Others::of(&engine.lock().unwrap().config.vrchat, target);
+    let api = vrc.inner().clone();
+    let check = tauri::async_runtime::spawn_blocking(move || api.lock().unwrap().reply_check(&want, &others, force))
+        .await
+        .map_err(|e| e.to_string())?;
+    if check.has_slot() {
+        engine.lock().unwrap().clear_reply_warning(target);
+    }
+    Ok(check)
 }
 
 /// Edit one message slot (rate-limited by VRChat to ~once/hour/slot).
@@ -799,6 +849,7 @@ pub fn run() {
             vrchat_friends,
             vrchat_refresh_friends,
             vrchat_messages,
+            vrchat_reply_check,
             vrchat_update_message
         ])
         .setup(|app| {

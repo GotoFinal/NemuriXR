@@ -14,8 +14,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use nemurixr_core::config::{
-    sanitize_status_description, AutoAcceptConfig, ListMode, SleepAutoReplyConfig, SleepStatusConfig, StatusPriority,
-    VrcStatus, MAX_MESSAGE_SLOT,
+    normalize_invite_message, sanitize_status_description, AutoAcceptConfig, ListMode, ReplySlotConfig, ReplyTarget,
+    SleepAutoReplyConfig, SleepStatusConfig, StatusPriority, VrcStatus, MAX_MESSAGE_SLOT,
 };
 use nemurixr_core::SleepPhase;
 
@@ -267,12 +267,15 @@ impl NotifKind {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum InviteAction {
-    /// Auto-accept: invite the sender into `instance`.
-    Accept { instance: String, message_slot: Option<u32> },
-    /// Sleep auto-reply with this response slot.
-    SleepReply { slot: u32 },
-    /// Auto-accept's decline message for requests it doesn't accept.
-    Decline { slot: u32 },
+    /// Auto-accept: invite the sender into `instance`, with the invite
+    /// message's slot + text when that's on (checked like the replies).
+    Accept { instance: String, message: Option<ReplySlotConfig> },
+    /// Sleep auto-reply with this slot + text (the slot is checked against
+    /// the text before replying; see `vrchat_reply_slot`).
+    SleepReply(ReplySlotConfig),
+    /// Auto-accept's decline message for requests it doesn't accept (checked
+    /// the same way).
+    Decline(ReplySlotConfig),
     Ignore,
 }
 
@@ -295,12 +298,13 @@ pub struct InviteCtx<'a> {
 /// Invites only get the sleep auto-reply.
 pub fn decide(kind: NotifKind, sender: &str, ctx: &InviteCtx) -> InviteAction {
     let r = ctx.auto_reply;
-    let sleep_reply = |wanted: bool, slot: u32| {
+    let sleep_reply = |wanted: bool, target: ReplyTarget, slot: u32, text: &str| {
         (wanted && r.active_in(ctx.phase) && r.includes(sender) && slot <= MAX_MESSAGE_SLOT)
-            .then_some(InviteAction::SleepReply { slot })
+            .then(|| InviteAction::SleepReply(reply_slot(target, slot, text)))
     };
     match kind {
-        NotifKind::Invite => sleep_reply(r.reply_to_invites, r.invite_reply_slot).unwrap_or(InviteAction::Ignore),
+        NotifKind::Invite => sleep_reply(r.reply_to_invites, ReplyTarget::InviteReply, r.invite_reply_slot, &r.invite_reply_text)
+            .unwrap_or(InviteAction::Ignore),
         NotifKind::RequestInvite => {
             let aa = ctx.auto_accept;
             let aa_active = aa.enabled && (!aa.only_when_sleep || ctx.phase.is_active());
@@ -316,7 +320,9 @@ pub fn decide(kind: NotifKind, sender: &str, ctx: &InviteCtx) -> InviteAction {
                     Some(instance) => {
                         return InviteAction::Accept {
                             instance: instance.to_string(),
-                            message_slot: aa.invite_message_enabled.then_some(aa.invite_message_slot),
+                            message: (aa.invite_message_enabled && aa.invite_message_slot <= MAX_MESSAGE_SLOT).then(|| {
+                                reply_slot(ReplyTarget::InviteMessage, aa.invite_message_slot, &aa.invite_message_text)
+                            }),
                         }
                     }
                     // Can't accept yet; they still get the sleep reply if on, but
@@ -324,15 +330,19 @@ pub fn decide(kind: NotifKind, sender: &str, ctx: &InviteCtx) -> InviteAction {
                     None => log::warn!("auto-accept: no current instance known yet; skipping"),
                 }
             }
-            if let Some(a) = sleep_reply(r.reply_to_requests, r.request_reply_slot) {
+            if let Some(a) = sleep_reply(r.reply_to_requests, ReplyTarget::RequestReply, r.request_reply_slot, &r.request_reply_text) {
                 return a;
             }
-            if aa_active && !eligible && aa.decline_message_enabled {
-                return InviteAction::Decline { slot: aa.decline_message_slot };
+            if aa_active && !eligible && aa.decline_message_enabled && aa.decline_message_slot <= MAX_MESSAGE_SLOT {
+                return InviteAction::Decline(reply_slot(ReplyTarget::Decline, aa.decline_message_slot, &aa.decline_message_text));
             }
             InviteAction::Ignore
         }
     }
+}
+
+fn reply_slot(target: ReplyTarget, slot: u32, text: &str) -> ReplySlotConfig {
+    ReplySlotConfig { target, slot, text: normalize_invite_message(text), in_use: true }
 }
 
 /// Notifications we've already acted on (bounded).
@@ -382,7 +392,7 @@ pub fn admit(handled: &mut Handled, notif_id: &str, sender: &str, action: Invite
     if action == InviteAction::Ignore || handled.seen(notif_id) {
         return InviteAction::Ignore;
     }
-    if matches!(action, InviteAction::SleepReply { .. }) && !handled.reply_allowed(sender, now) {
+    if matches!(action, InviteAction::SleepReply(_)) && !handled.reply_allowed(sender, now) {
         log::info!("sleep auto-reply: already replied to {sender} recently; skipping");
         handled.mark(notif_id);
         return InviteAction::Ignore;
@@ -623,6 +633,14 @@ mod tests {
         SleepAutoReplyConfig { enabled: true, invite_reply_slot: 2, request_reply_slot: 4, ..Default::default() }
     }
 
+    fn sleep_reply(target: ReplyTarget, slot: u32, text: &str) -> InviteAction {
+        InviteAction::SleepReply(reply_slot(target, slot, text))
+    }
+
+    fn decline(slot: u32, text: &str) -> InviteAction {
+        InviteAction::Decline(reply_slot(ReplyTarget::Decline, slot, text))
+    }
+
     fn ctx<'a>(phase: SleepPhase, aa: &'a AutoAcceptConfig, r: &'a SleepAutoReplyConfig) -> InviteCtx<'a> {
         InviteCtx { phase, player_count: 1, instance: Some("wrld_x:1"), auto_accept: aa, auto_reply: r }
     }
@@ -636,17 +654,17 @@ mod tests {
         let c = ctx(SleepPhase::Sleep, &aa, &r);
         assert_eq!(
             decide(NotifKind::RequestInvite, "usr_friend", &c),
-            InviteAction::Accept { instance: "wrld_x:1".into(), message_slot: None }
+            InviteAction::Accept { instance: "wrld_x:1".into(), message: None }
         );
-        assert_eq!(decide(NotifKind::RequestInvite, "usr_other", &c), InviteAction::SleepReply { slot: 4 });
+        assert_eq!(decide(NotifKind::RequestInvite, "usr_other", &c), sleep_reply(ReplyTarget::RequestReply, 4, ""));
         // Awake: no sleep reply, so auto-accept's decline message applies.
         let c = ctx(SleepPhase::Awake, &aa, &r);
-        assert_eq!(decide(NotifKind::RequestInvite, "usr_other", &c), InviteAction::Decline { slot: 9 });
+        assert_eq!(decide(NotifKind::RequestInvite, "usr_other", &c), decline(9, ""));
         // Auto-reply off for requests: decline message even while asleep.
         let mut r2 = reply_on();
         r2.reply_to_requests = false;
         let c = ctx(SleepPhase::Sleep, &aa, &r2);
-        assert_eq!(decide(NotifKind::RequestInvite, "usr_other", &c), InviteAction::Decline { slot: 9 });
+        assert_eq!(decide(NotifKind::RequestInvite, "usr_other", &c), decline(9, ""));
     }
 
     #[test]
@@ -656,7 +674,7 @@ mod tests {
         let r = reply_on();
         let mut c = ctx(SleepPhase::Sleep, &aa, &r);
         c.instance = None;
-        assert_eq!(decide(NotifKind::RequestInvite, "usr_friend", &c), InviteAction::SleepReply { slot: 4 });
+        assert_eq!(decide(NotifKind::RequestInvite, "usr_friend", &c), sleep_reply(ReplyTarget::RequestReply, 4, ""));
         let off = SleepAutoReplyConfig::default();
         let mut c = ctx(SleepPhase::Sleep, &aa, &off);
         c.instance = None;
@@ -667,15 +685,15 @@ mod tests {
     fn invites_only_get_the_sleep_reply_in_the_right_phase_and_audience() {
         let aa = aa_whitelist(&[]);
         let mut r = reply_on();
-        assert_eq!(decide(NotifKind::Invite, "usr_a", &ctx(SleepPhase::Sleep, &aa, &r)), InviteAction::SleepReply { slot: 2 });
+        assert_eq!(decide(NotifKind::Invite, "usr_a", &ctx(SleepPhase::Sleep, &aa, &r)), sleep_reply(ReplyTarget::InviteReply, 2, ""));
         assert_eq!(decide(NotifKind::Invite, "usr_a", &ctx(SleepPhase::Prepare, &aa, &r)), InviteAction::Ignore);
         assert_eq!(decide(NotifKind::Invite, "usr_a", &ctx(SleepPhase::Awake, &aa, &r)), InviteAction::Ignore);
         r.also_when_preparing = true;
-        assert_eq!(decide(NotifKind::Invite, "usr_a", &ctx(SleepPhase::Prepare, &aa, &r)), InviteAction::SleepReply { slot: 2 });
+        assert_eq!(decide(NotifKind::Invite, "usr_a", &ctx(SleepPhase::Prepare, &aa, &r)), sleep_reply(ReplyTarget::InviteReply, 2, ""));
         r.audience = ReplyAudience::Blacklist;
         r.player_ids = vec!["usr_a".into()];
         assert_eq!(decide(NotifKind::Invite, "usr_a", &ctx(SleepPhase::Sleep, &aa, &r)), InviteAction::Ignore);
-        assert_eq!(decide(NotifKind::Invite, "usr_b", &ctx(SleepPhase::Sleep, &aa, &r)), InviteAction::SleepReply { slot: 2 });
+        assert_eq!(decide(NotifKind::Invite, "usr_b", &ctx(SleepPhase::Sleep, &aa, &r)), sleep_reply(ReplyTarget::InviteReply, 2, ""));
         r.reply_to_invites = false;
         assert_eq!(decide(NotifKind::Invite, "usr_b", &ctx(SleepPhase::Sleep, &aa, &r)), InviteAction::Ignore);
         // A slot VRChat doesn't have is never sent.
@@ -689,17 +707,48 @@ mod tests {
     }
 
     #[test]
+    fn replies_carry_their_normalized_text() {
+        let mut aa = aa_whitelist(&[]);
+        aa.decline_message_enabled = true;
+        aa.decline_message_slot = 9;
+        aa.decline_message_text = "  Not   now ".into();
+        let mut r = reply_on();
+        r.invite_reply_text = "Sleeping\nzzz".into();
+        r.request_reply_text = "Asleep, sorry".into();
+        let c = ctx(SleepPhase::Sleep, &aa, &r);
+        assert_eq!(decide(NotifKind::Invite, "usr_a", &c), sleep_reply(ReplyTarget::InviteReply, 2, "Sleeping zzz"));
+        assert_eq!(decide(NotifKind::RequestInvite, "usr_a", &c), sleep_reply(ReplyTarget::RequestReply, 4, "Asleep, sorry"));
+        let c = ctx(SleepPhase::Awake, &aa, &r);
+        assert_eq!(decide(NotifKind::RequestInvite, "usr_a", &c), decline(9, "Not now"));
+        // The invite message on accept carries its text too.
+        let mut aa2 = aa_whitelist(&["usr_friend"]);
+        aa2.invite_message_enabled = true;
+        aa2.invite_message_slot = 1;
+        aa2.invite_message_text = " Come in,  I'm asleep ".into();
+        assert_eq!(
+            decide(NotifKind::RequestInvite, "usr_friend", &ctx(SleepPhase::Sleep, &aa2, &r)),
+            InviteAction::Accept {
+                instance: "wrld_x:1".into(),
+                message: Some(reply_slot(ReplyTarget::InviteMessage, 1, "Come in, I'm asleep"))
+            }
+        );
+        // A decline slot VRChat doesn't have is never sent.
+        aa.decline_message_slot = 12;
+        assert_eq!(decide(NotifKind::RequestInvite, "usr_a", &ctx(SleepPhase::Awake, &aa, &r)), InviteAction::Ignore);
+    }
+
+    #[test]
     fn each_notification_is_answered_once_and_senders_are_paced() {
         let mut h = Handled::default();
         let now = Instant::now();
-        let reply = InviteAction::SleepReply { slot: 0 };
+        let reply = sleep_reply(ReplyTarget::InviteReply, 0, "");
         assert_eq!(admit(&mut h, "not_1", "usr_a", reply.clone(), now), reply);
         assert_eq!(admit(&mut h, "not_1", "usr_a", reply.clone(), now), InviteAction::Ignore, "same notification");
         assert_eq!(admit(&mut h, "not_2", "usr_a", reply.clone(), now), InviteAction::Ignore, "same sender, too soon");
         assert_eq!(admit(&mut h, "not_3", "usr_b", reply.clone(), now), reply);
         assert_eq!(admit(&mut h, "not_4", "usr_a", reply.clone(), now + REPLY_COOLDOWN), reply, "cooldown over");
         // Accepts aren't paced per sender, but are still once per notification.
-        let accept = InviteAction::Accept { instance: "wrld_x:1".into(), message_slot: None };
+        let accept = InviteAction::Accept { instance: "wrld_x:1".into(), message: None };
         assert_eq!(admit(&mut h, "not_5", "usr_a", accept.clone(), now), accept);
         assert_eq!(admit(&mut h, "not_5", "usr_a", accept.clone(), now), InviteAction::Ignore);
         // An ignored notification isn't recorded (nothing was done).

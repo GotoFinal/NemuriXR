@@ -60,6 +60,8 @@
         desc="Attach one of your VRChat invite messages when accepting"
         bind:enabled={aa.invite_message_enabled}
         bind:slot={aa.invite_message_slot}
+        target="invite_message"
+        bind:text={aa.invite_message_text}
         onchange={save}
         placeholder="e.g. Sleeping — come on in! zzz"
       />
@@ -70,6 +72,8 @@
         desc="Reply to requests that aren't accepted with a message"
         bind:enabled={aa.decline_message_enabled}
         bind:slot={aa.decline_message_slot}
+        target="decline"
+        bind:text={aa.decline_message_text}
         onchange={save}
         placeholder="e.g. Sleeping right now — catch you later!"
       />

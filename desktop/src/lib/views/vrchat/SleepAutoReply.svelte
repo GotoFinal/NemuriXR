@@ -35,6 +35,8 @@
         desc="When someone invites you, reply with one of your invite responses"
         bind:enabled={ar.reply_to_invites}
         bind:slot={ar.invite_reply_slot}
+        target="invite_reply"
+        bind:text={ar.invite_reply_text}
         onchange={save}
         placeholder="e.g. Sleeping right now, talk later!"
       />
@@ -45,6 +47,8 @@
         desc="When someone asks you for an invite, reply with one of your request responses"
         bind:enabled={ar.reply_to_requests}
         bind:slot={ar.request_reply_slot}
+        target="request_reply"
+        bind:text={ar.request_reply_text}
         onchange={save}
         placeholder="e.g. Sleeping right now, talk later!"
       />
@@ -81,9 +85,10 @@
         </li>
       </ol>
       <p>
-        Invites only get this auto-reply. The request responses are the same slots as Auto-Accept's decline message, so
-        choosing the same slot sends the same text. VRChat limits editing a slot's text to about once an hour, so the reply
-        always uses the slot's saved text.
+        Invites only get this auto-reply. The request responses are the same slots as Auto-Accept's decline message: each
+        keeps its own text, and neither overwrites a slot the other one uses. If a slot's text changed on VRChat, it's put
+        back (or another slot is used) before replying; when no slot can be edited yet, the reply still goes out, but without
+        a message rather than with the wrong text.
       </p>
     </div>
 

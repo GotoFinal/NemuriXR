@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Config, Friend, InviteMessage, LoginOutcome, LoginStatus, SleepPhase, State } from "./types";
+import type { Config, Friend, InviteMessage, LoginOutcome, LoginStatus, ReplyCheck, ReplyTarget, SleepPhase, State } from "./types";
 
 export const getConfig = () => invoke<Config>("get_config");
 export const setConfig = (config: Config) => invoke("set_config", { config });
@@ -42,6 +42,25 @@ export const vrchatVerify2fa = (method: string, code: string) => invoke<LoginOut
 export const vrchatLogout = () => invoke<LoginStatus>("vrchat_logout");
 export const vrchatFriends = () => invoke<Friend[]>("vrchat_friends");
 export const vrchatRefreshFriends = () => invoke<Friend[]>("vrchat_refresh_friends");
-export const vrchatMessages = (kind: MessageKind) => invoke<InviteMessage[]>("vrchat_messages", { kind });
+/** Cached for 5 min by the backend; `force` reloads (at most every 15 s). */
+export const vrchatMessages = (kind: MessageKind, force = false) => invoke<InviteMessage[]>("vrchat_messages", { kind, force });
+/** One automatic reply's slot: its text, what the slot says, what the next reply does. */
+export const vrchatReplyCheck = (target: ReplyTarget, slot: number, text: string, force = false) =>
+  invoke<ReplyCheck>("vrchat_reply_check", { target, slot, text, force });
 export const vrchatUpdateMessage = (kind: MessageKind, slot: number, text: string) =>
   invoke<InviteMessage[]>("vrchat_update_message", { kind, slot, text });
+
+/** The longest invite / response message (characters). */
+export const INVITE_MESSAGE_MAX = 64;
+
+/** Normalize a reply text like the backend (`normalize_invite_message`), which
+ * follows OyasumiVR: trimmed, whitespace runs collapsed to one space, control
+ * characters dropped, cut to 64 characters (no trailing space). */
+export function normalizeInviteMessage(s: string): string {
+  const collapsed = s
+    .replace(/[\s\u0085\ufeff]+/g, " ")
+    .replace(/\p{Cc}/gu, "")
+    .replace(/ {2,}/g, " ")
+    .trim();
+  return Array.from(collapsed).slice(0, INVITE_MESSAGE_MAX).join("").trimEnd();
+}

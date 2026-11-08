@@ -321,12 +321,23 @@ pub struct AutoAcceptConfig {
     pub max_players: u32,
     /// Send one of your VRChat invite-message templates when accepting.
     pub invite_message_enabled: bool,
-    /// Which invite-message slot (0–11) to send.
+    /// Which invite-message slot (0–11) to send (preferred, like the replies'
+    /// slots).
     pub invite_message_slot: u32,
+    /// The text the invite message should say (normalized, see
+    /// [`normalize_invite_message`]). Before each accept the slot is checked
+    /// against it and repaired if it changed. Empty (configs from before this
+    /// existed) = send `invite_message_slot` as it is, unchecked.
+    pub invite_message_text: String,
     /// Send a decline message to requests that are NOT auto-accepted.
     pub decline_message_enabled: bool,
     /// Which request-response slot (0–11) to send when declining.
     pub decline_message_slot: u32,
+    /// The text the decline message should say (normalized, see
+    /// [`normalize_invite_message`]). Before each decline the slot is checked
+    /// against it and repaired if it changed. Empty (configs from before this
+    /// existed) = send `decline_message_slot` as it is, unchecked.
+    pub decline_message_text: String,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -471,6 +482,98 @@ pub enum ReplyAudience {
 /// Highest VRChat message slot (slots are 0–11).
 pub const MAX_MESSAGE_SLOT: u32 = 11;
 
+/// The longest invite / response message, in characters (as OyasumiVR cuts it).
+pub const INVITE_MESSAGE_MAX: usize = 64;
+
+/// Normalize an invite / response message the way OyasumiVR does before it
+/// looks for (or writes) a slot with that text: trimmed, every run of
+/// whitespace collapsed to one space, cut to [`INVITE_MESSAGE_MAX`]
+/// characters. Other control characters are dropped as well, and a space left
+/// at the end by the cut is trimmed. (Mirrored by `normalizeInviteMessage` in
+/// the desktop app.)
+pub fn normalize_invite_message(s: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for c in s.chars() {
+        if c.is_whitespace() || c == '\u{feff}' {
+            pending_space = !out.is_empty();
+        } else if !c.is_control() {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(c);
+        }
+    }
+    out.chars().take(INVITE_MESSAGE_MAX).collect::<String>().trim_end().to_string()
+}
+
+/// One of the automatic replies / invites that carries a message slot.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyTarget {
+    /// Sleep Auto-Reply to an invite (a `response` message).
+    InviteReply,
+    /// Sleep Auto-Reply to an invite request (a `requestResponse` message).
+    RequestReply,
+    /// Auto-Accept's decline message (a `requestResponse` message).
+    Decline,
+    /// Auto-Accept's invite message, sent when accepting (a `message` message).
+    InviteMessage,
+}
+
+impl ReplyTarget {
+    pub const ALL: [ReplyTarget; 4] =
+        [ReplyTarget::InviteReply, ReplyTarget::RequestReply, ReplyTarget::Decline, ReplyTarget::InviteMessage];
+
+    /// The VRChat message type its slot belongs to (`/message/{userId}/{type}`).
+    pub fn message_kind(self) -> &'static str {
+        match self {
+            ReplyTarget::InviteReply => "response",
+            ReplyTarget::RequestReply | ReplyTarget::Decline => "requestResponse",
+            ReplyTarget::InviteMessage => "message",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "invite_reply" => Some(ReplyTarget::InviteReply),
+            "request_reply" => Some(ReplyTarget::RequestReply),
+            "decline" => Some(ReplyTarget::Decline),
+            "invite_message" => Some(ReplyTarget::InviteMessage),
+            _ => None,
+        }
+    }
+}
+
+/// A reply's configured slot and text, as the reply should be sent.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ReplySlotConfig {
+    pub target: ReplyTarget,
+    /// The preferred slot (0–11).
+    pub slot: u32,
+    /// The wanted text, normalized. Empty = not set: send `slot` unchecked.
+    pub text: String,
+    /// The reply is switched on (its feature and its own toggle).
+    pub in_use: bool,
+}
+
+impl VrchatConfig {
+    /// The slot + text configured for `target`.
+    pub fn reply_slot(&self, target: ReplyTarget) -> ReplySlotConfig {
+        let (ar, aa) = (&self.sleep_auto_reply, &self.auto_accept);
+        let (slot, text, in_use) = match target {
+            ReplyTarget::InviteReply => (ar.invite_reply_slot, &ar.invite_reply_text, ar.enabled && ar.reply_to_invites),
+            ReplyTarget::RequestReply => (ar.request_reply_slot, &ar.request_reply_text, ar.enabled && ar.reply_to_requests),
+            ReplyTarget::Decline => (aa.decline_message_slot, &aa.decline_message_text, aa.enabled && aa.decline_message_enabled),
+            ReplyTarget::InviteMessage => {
+                (aa.invite_message_slot, &aa.invite_message_text, aa.enabled && aa.invite_message_enabled)
+            }
+        };
+        ReplySlotConfig { target, slot, text: normalize_invite_message(text), in_use }
+    }
+}
+
 /// While asleep, answer incoming invites and invite requests with one of your
 /// VRChat response messages (e.g. "Sleeping right now, talk later!"). Invite
 /// requests that Auto-Accept accepts are still accepted first.
@@ -482,12 +585,21 @@ pub struct SleepAutoReplyConfig {
     pub also_when_preparing: bool,
     /// Reply to `invite` notifications (someone invites you).
     pub reply_to_invites: bool,
-    /// Slot (0–11) of your `response` messages used for invites.
+    /// Slot (0–11) of your `response` messages used for invites (preferred:
+    /// another slot is used when it already has, or can be given, the text).
     pub invite_reply_slot: u32,
+    /// The text the invite reply should say (normalized, see
+    /// [`normalize_invite_message`]). Before each reply the slot is checked
+    /// against it and repaired if it changed. Empty (configs from before this
+    /// existed) = send `invite_reply_slot` as it is, unchecked.
+    pub invite_reply_text: String,
     /// Reply to `requestInvite` notifications (someone asks you for an invite).
     pub reply_to_requests: bool,
-    /// Slot (0–11) of your `requestResponse` messages used for invite requests.
+    /// Slot (0–11) of your `requestResponse` messages used for invite
+    /// requests (preferred, like `invite_reply_slot`).
     pub request_reply_slot: u32,
+    /// The text the invite-request reply should say (like `invite_reply_text`).
+    pub request_reply_text: String,
     pub audience: ReplyAudience,
     /// VRChat user ids for the white/blacklist.
     pub player_ids: Vec<String>,
@@ -500,8 +612,10 @@ impl Default for SleepAutoReplyConfig {
             also_when_preparing: false,
             reply_to_invites: true,
             invite_reply_slot: 0,
+            invite_reply_text: String::new(),
             reply_to_requests: true,
             request_reply_slot: 0,
+            request_reply_text: String::new(),
             audience: ReplyAudience::Everyone,
             player_ids: Vec::new(),
         }
@@ -603,6 +717,24 @@ impl NightSettings {
             self.vrchat.sleep_status = cfg.vrchat.sleep_status.clone();
             self.vrchat.sleep_auto_reply = cfg.vrchat.sleep_auto_reply.clone();
             self.includes_sleep_social = true;
+        }
+        // Profiles saved before the reply texts existed have none: for the
+        // slot they share with the live settings, the live text is the one
+        // that slot is meant to say. (A different slot keeps "no text": sent
+        // as it is, never rewritten to the live text.)
+        let (mine, live) = (&mut self.vrchat.sleep_auto_reply, &cfg.vrchat.sleep_auto_reply);
+        if mine.invite_reply_text.is_empty() && mine.invite_reply_slot == live.invite_reply_slot {
+            mine.invite_reply_text = live.invite_reply_text.clone();
+        }
+        if mine.request_reply_text.is_empty() && mine.request_reply_slot == live.request_reply_slot {
+            mine.request_reply_text = live.request_reply_text.clone();
+        }
+        let (mine, live) = (&mut self.vrchat.auto_accept, &cfg.vrchat.auto_accept);
+        if mine.decline_message_text.is_empty() && mine.decline_message_slot == live.decline_message_slot {
+            mine.decline_message_text = live.decline_message_text.clone();
+        }
+        if mine.invite_message_text.is_empty() && mine.invite_message_slot == live.invite_message_slot {
+            mine.invite_message_text = live.invite_message_text.clone();
         }
     }
 }
@@ -780,8 +912,10 @@ impl Default for AutoAcceptConfig {
             max_players: 2,
             invite_message_enabled: false,
             invite_message_slot: 0,
+            invite_message_text: String::new(),
             decline_message_enabled: false,
             decline_message_slot: 0,
+            decline_message_text: String::new(),
         }
     }
 }
@@ -1102,5 +1236,80 @@ mod tests {
         let out = serde_json::to_string(&cfg).unwrap();
         assert!(!out.contains("bashrc"));
         assert!(!out.contains("\"path\""));
+    }
+
+    #[test]
+    fn invite_messages_are_normalized_like_oyasumivr() {
+        assert_eq!(normalize_invite_message("  Sleeping   right\tnow,\n\ntalk later!  "), "Sleeping right now, talk later!");
+        assert_eq!(normalize_invite_message(""), "");
+        assert_eq!(normalize_invite_message(" \t\n "), "");
+        assert_eq!(normalize_invite_message("zzz\u{0}\u{7}!"), "zzz!", "control characters dropped");
+        assert_eq!(normalize_invite_message("\u{feff}a\u{3000}b"), "a b", "Unicode spaces count as whitespace");
+        // Cut to 64 characters (not bytes), without leaving a space at the end.
+        let long = "ü".repeat(70);
+        assert_eq!(normalize_invite_message(&long).chars().count(), INVITE_MESSAGE_MAX);
+        let edge = format!("{} b", "a".repeat(63));
+        assert_eq!(normalize_invite_message(&edge), "a".repeat(63));
+        // Idempotent.
+        let n = normalize_invite_message("  a  b  ");
+        assert_eq!(normalize_invite_message(&n), n);
+    }
+
+    #[test]
+    fn old_configs_have_no_reply_texts_and_keep_their_slots() {
+        // A config saved before the texts existed: only slots.
+        let old: Config = serde_json::from_str(
+            r#"{"vrchat":{"sleep_auto_reply":{"enabled":true,"invite_reply_slot":2,"request_reply_slot":4},
+                "auto_accept":{"enabled":true,"decline_message_enabled":true,"decline_message_slot":9,
+                    "invite_message_enabled":true,"invite_message_slot":6}}}"#,
+        )
+        .unwrap();
+        let r = old.vrchat.reply_slot(ReplyTarget::InviteReply);
+        assert_eq!((r.slot, r.text.as_str(), r.in_use), (2, "", true));
+        assert_eq!(old.vrchat.reply_slot(ReplyTarget::RequestReply).slot, 4);
+        let d = old.vrchat.reply_slot(ReplyTarget::Decline);
+        assert_eq!((d.slot, d.text.as_str(), d.in_use), (9, "", true));
+        let i = old.vrchat.reply_slot(ReplyTarget::InviteMessage);
+        assert_eq!((i.slot, i.text.as_str(), i.in_use), (6, "", true));
+        // And round-trip with the new fields.
+        let mut cfg = old.clone();
+        cfg.vrchat.sleep_auto_reply.request_reply_text = "  Asleep,   sorry ".into();
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back.vrchat.reply_slot(ReplyTarget::RequestReply).text, "Asleep, sorry", "normalized when used");
+        assert_eq!(ReplyTarget::Decline.message_kind(), "requestResponse");
+        assert_eq!(ReplyTarget::InviteReply.message_kind(), "response");
+        assert_eq!(ReplyTarget::InviteMessage.message_kind(), "message");
+        assert_eq!(ReplyTarget::from_name("invite_message"), Some(ReplyTarget::InviteMessage));
+        assert_eq!(ReplyTarget::from_name("request_reply"), Some(ReplyTarget::RequestReply));
+        assert_eq!(serde_json::to_string(&ReplyTarget::InviteReply).unwrap(), "\"invite_reply\"");
+    }
+
+    #[test]
+    fn profiles_without_reply_texts_take_the_live_text_only_for_the_same_slot() {
+        let mut cfg = Config::default();
+        cfg.vrchat.sleep_auto_reply.enabled = true;
+        cfg.vrchat.sleep_auto_reply.invite_reply_slot = 2;
+        cfg.vrchat.sleep_auto_reply.request_reply_slot = 4;
+        cfg.vrchat.auto_accept.decline_message_slot = 9;
+        cfg.vrchat.auto_accept.invite_message_slot = 1;
+        // Saved before the texts existed.
+        cfg.profiles.push(NightProfile::from_config(&cfg, "Old", ProfileIcon::Moon));
+        cfg.vrchat.sleep_auto_reply.invite_reply_text = "Sleeping zzz".into();
+        cfg.vrchat.auto_accept.decline_message_text = "Not now".into();
+        cfg.vrchat.auto_accept.invite_message_text = "Come in, I'm asleep".into();
+        assert_eq!(cfg.active_profile(), Some(0), "setting the text doesn't make the old profile custom");
+        cfg.apply_profile(0);
+        assert_eq!(cfg.vrchat.sleep_auto_reply.invite_reply_text, "Sleeping zzz", "kept on apply");
+        assert_eq!(cfg.vrchat.auto_accept.decline_message_text, "Not now");
+        assert_eq!(cfg.vrchat.auto_accept.invite_message_text, "Come in, I'm asleep");
+
+        // A profile on another slot: its slot is sent as it is, not rewritten.
+        let mut other = NightProfile::from_config(&cfg, "Other", ProfileIcon::House);
+        other.settings.vrchat.sleep_auto_reply.invite_reply_slot = 7;
+        other.settings.vrchat.sleep_auto_reply.invite_reply_text.clear();
+        cfg.profiles.push(other);
+        cfg.apply_profile(1);
+        assert_eq!(cfg.vrchat.sleep_auto_reply.invite_reply_slot, 7);
+        assert_eq!(cfg.vrchat.sleep_auto_reply.invite_reply_text, "");
     }
 }

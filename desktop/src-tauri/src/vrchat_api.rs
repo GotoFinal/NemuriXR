@@ -17,6 +17,10 @@ use reqwest::header::SET_COOKIE;
 use serde::Serialize;
 use serde_json::Value;
 
+use nemurixr_core::config::ReplySlotConfig;
+
+use crate::vrchat_reply_slot::{self as reply_slot, Messages, NoSlot, Others, Ready, ReplyCheck, SlotCache, WriteError};
+
 const API: &str = "https://api.vrchat.cloud/api/1";
 const KEYRING_SERVICE: &str = "NemuriXR";
 const KEY_AUTH: &str = "vrchat_auth";
@@ -49,13 +53,14 @@ pub struct Friend {
 }
 
 /// One of the user's 12 invite-message templates (slots 0–11).
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct InviteMessage {
     pub slot: u32,
     pub message: String,
-    /// False while the slot is in its edit cooldown.
+    /// False while the slot is in its edit cooldown (VRChat's `canBeUpdated`).
     pub can_update: bool,
-    /// Minutes left before this slot can be edited again.
+    /// Minutes left before this slot can be edited again (VRChat's
+    /// `remainingCooldownMinutes`).
     pub cooldown_minutes: u32,
 }
 
@@ -109,7 +114,14 @@ pub struct Api {
     status: Option<String>,
     status_description: Option<String>,
     limiter: RateLimiter,
+    /// Message lists per type, for checking reply slots (see `vrchat_reply_slot`).
+    slots: SlotCache,
 }
+
+/// Per-minute caps: loading a message list, and editing a slot (on top of
+/// VRChat's own ~1 edit per slot per hour).
+const MESSAGES_LIST_PER_MIN: usize = 6;
+const MESSAGES_UPDATE_PER_MIN: usize = 6;
 
 impl Api {
     pub fn new() -> Self {
@@ -129,6 +141,7 @@ impl Api {
             status: None,
             status_description: None,
             limiter: RateLimiter::default(),
+            slots: SlotCache::default(),
         };
         api.load_cookies();
         api
@@ -140,7 +153,8 @@ impl Api {
     }
 
     /// Accept an invite request by inviting the user into our instance.
-    /// `message_slot` optionally attaches one of the user's invite messages.
+    /// `message_slot` optionally attaches one of the user's invite messages;
+    /// `None` sends `{instanceId}` only (see `invite_body`).
     pub fn invite_user(&mut self, user_id: &str, instance_id: &str, message_slot: Option<u32>) -> bool {
         if self.user_id.is_none() {
             return false;
@@ -149,10 +163,7 @@ impl Api {
             log::warn!("VRChat: invite rate-limited, skipping");
             return false;
         }
-        let mut body = serde_json::json!({ "instanceId": instance_id });
-        if let Some(slot) = message_slot {
-            body["messageSlot"] = serde_json::json!(slot);
-        }
+        let body = invite_body(instance_id, message_slot);
         match self
             .client
             .post(format!("{API}/invite/{user_id}"))
@@ -172,7 +183,8 @@ impl Api {
     /// (`POST /invite/{notificationId}/response` with `responseSlot`). For an
     /// invite request the slot is one of your `requestResponse` messages; for
     /// an invite, one of your `response` messages (see `message_kind`).
-    pub fn respond_invite(&mut self, notification_id: &str, slot: u32) -> bool {
+    /// `None` answers without a message (`{}`, see `response_body`).
+    pub fn respond_invite(&mut self, notification_id: &str, slot: Option<u32>) -> bool {
         if !self.limiter.allow("invite", 12) {
             log::warn!("VRChat: invite response rate-limited, skipping");
             return false;
@@ -181,7 +193,7 @@ impl Api {
             .client
             .post(format!("{API}/invite/{notification_id}/response"))
             .header("Cookie", self.cookie_header())
-            .json(&serde_json::json!({ "responseSlot": slot }))
+            .json(&response_body(slot))
             .send()
         {
             Ok(r) => r.status().is_success(),
@@ -192,13 +204,76 @@ impl Api {
         }
     }
 
-    /// Fetch a message-template list. `kind` is "message" (invite messages),
-    /// "response" (replies to invites) or "requestResponse" (replies to invite
-    /// requests). 12 slots (0–11).
-    pub fn messages(&mut self, kind: &str) -> Result<Vec<InviteMessage>, String> {
+    /// A message-template list, for the editor. `kind` is "message" (invite
+    /// messages), "response" (replies to invites) or "requestResponse"
+    /// (replies to invite requests); 12 slots (0–11). Served from the cache
+    /// while it's fresh (5 min); `force` ("Reload") reloads unless it was
+    /// loaded in the last 15 s.
+    pub fn messages(&mut self, kind: &str, force: bool) -> Result<Vec<InviteMessage>, String> {
+        let kind = message_kind(kind);
+        let now = Instant::now();
+        self.refresh_messages(kind, force, now)?;
+        let user = self.user_id.clone().unwrap_or_default();
+        Ok(self.slots.slots(&user, kind).iter().map(|s| s.to_api(now)).collect())
+    }
+
+    /// Update a message slot's text from the editor. VRChat rate-limits this
+    /// to roughly once per hour per slot. Returns VRChat's answer (the list).
+    pub fn update_message(&mut self, kind: &str, slot: u32, text: &str) -> Result<Vec<InviteMessage>, String> {
         let kind = message_kind(kind);
         let Some(uid) = self.user_id.clone() else { return Err("Not signed in".into()) };
-        if !self.limiter.allow("messages", 6) {
+        let now = Instant::now();
+        if self.slots.slots(&uid, kind).iter().any(|s| s.slot == slot && s.editable_at.is_some_and(|t| t > now)) {
+            return Err("VRChat only allows editing a message once per hour. Try again later.".into());
+        }
+        let r = self.write_message(kind, slot, text);
+        self.slots.invalidate(kind);
+        if r.as_ref().map_or_else(|e| e.cooldown, |_| true) {
+            self.slots.note_edit(&uid, kind, slot, now);
+        }
+        r.map_err(|e| e.message)
+    }
+
+    /// Make sure `want`'s reply slot says its text, repairing it if needed
+    /// (see `vrchat_reply_slot::ensure`), and say which slot to reply with.
+    pub fn ensure_reply_slot(&mut self, want: &ReplySlotConfig, others: &Others) -> Result<Ready, NoSlot> {
+        let mut cache = std::mem::take(&mut self.slots);
+        let r = reply_slot::ensure(self, &mut cache, want, others, Instant::now());
+        self.slots = cache;
+        r
+    }
+
+    /// The UI's view of one reply's slot; `force` = "Check now" (reloads,
+    /// at most every 15 s per type).
+    pub fn reply_check(&mut self, want: &ReplySlotConfig, others: &Others, force: bool) -> ReplyCheck {
+        let kind = want.target.message_kind();
+        let now = Instant::now();
+        let error = self.refresh_messages(kind, force, now).err();
+        let user = self.user_id.clone().unwrap_or_default();
+        let fetched_at = self.slots.last_seen(kind).map(|l| l.fetched_at);
+        reply_slot::check_view(want, others, &self.slots.slots(&user, kind), fetched_at, error, now)
+    }
+
+    /// Load `kind`'s list into the cache if it needs it.
+    fn refresh_messages(&mut self, kind: &'static str, force: bool, now: Instant) -> Result<(), String> {
+        if self.user_id.is_none() {
+            return Err("Not signed in".into());
+        }
+        if !self.slots.needs_load(kind, force, now) {
+            return Ok(());
+        }
+        let list = self.fetch_messages(kind)?;
+        self.slots.store(kind, &list, now);
+        if force {
+            self.slots.forget_rewrites(kind);
+        }
+        Ok(())
+    }
+
+    /// `GET /message/{userId}/{kind}`.
+    fn fetch_messages(&mut self, kind: &'static str) -> Result<Vec<InviteMessage>, String> {
+        let Some(uid) = self.user_id.clone() else { return Err("Not signed in".into()) };
+        if !self.limiter.allow("messages", MESSAGES_LIST_PER_MIN) {
             return Err("Too many requests; try again shortly".into());
         }
         let resp = self
@@ -214,13 +289,12 @@ impl Api {
         Ok(parse_messages(body))
     }
 
-    /// Update a message slot's text. VRChat rate-limits this to roughly once per
-    /// hour per slot. Returns the refreshed list on success.
-    pub fn update_message(&mut self, kind: &str, slot: u32, text: &str) -> Result<Vec<InviteMessage>, String> {
-        let kind = message_kind(kind);
-        let Some(uid) = self.user_id.clone() else { return Err("Not signed in".into()) };
-        if !self.limiter.allow("messages", 6) {
-            return Err("Too many requests; try again shortly".into());
+    /// `PUT /message/{userId}/{kind}/{slot}` with `{message}`.
+    fn write_message(&mut self, kind: &'static str, slot: u32, text: &str) -> Result<Vec<InviteMessage>, WriteError> {
+        let err = |message: String| WriteError { message, cooldown: false };
+        let Some(uid) = self.user_id.clone() else { return Err(err("Not signed in".into())) };
+        if !self.limiter.allow("message_update", MESSAGES_UPDATE_PER_MIN) {
+            return Err(err("Too many requests; try again shortly".into()));
         }
         let resp = self
             .client
@@ -228,9 +302,12 @@ impl Api {
             .header("Cookie", self.cookie_header())
             .json(&serde_json::json!({ "message": text }))
             .send()
-            .map_err(net_error)?;
+            .map_err(|e| err(net_error(e)))?;
         if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err("VRChat only allows editing a message once per hour. Try again later.".into());
+            return Err(WriteError {
+                message: "VRChat only allows editing a message once per hour. Try again later.".into(),
+                cooldown: true,
+            });
         }
         if !resp.status().is_success() {
             let body: Value = resp.json().unwrap_or(Value::Null);
@@ -240,9 +317,9 @@ impl Api {
                 .and_then(Value::as_str)
                 .unwrap_or("Couldn't update the message")
                 .to_string();
-            return Err(msg);
+            return Err(err(msg));
         }
-        let body: Value = resp.json().map_err(net_error)?;
+        let body: Value = resp.json().map_err(|e| err(net_error(e)))?;
         Ok(parse_messages(body))
     }
 
@@ -505,8 +582,42 @@ impl Api {
         self.username = None;
         self.status = None;
         self.status_description = None;
+        self.slots.clear();
         store_secret(KEY_AUTH, None);
         store_secret(KEY_2FA, None);
+    }
+}
+
+impl Messages for Api {
+    fn user(&self) -> Option<String> {
+        self.user_id.clone()
+    }
+    fn list(&mut self, kind: &'static str) -> Result<Vec<InviteMessage>, String> {
+        self.fetch_messages(kind)
+    }
+    fn write(&mut self, kind: &'static str, slot: u32, text: &str) -> Result<Vec<InviteMessage>, WriteError> {
+        self.write_message(kind, slot, text)
+    }
+}
+
+/// `POST /invite/{userId}` body. Without a slot the `messageSlot` key is left
+/// out, as OyasumiVR's `inviteUser` does (`JSON.stringify` drops the
+/// `undefined` slot): `{"instanceId": …}`.
+fn invite_body(instance_id: &str, message_slot: Option<u32>) -> Value {
+    let mut body = serde_json::json!({ "instanceId": instance_id });
+    if let Some(slot) = message_slot {
+        body["messageSlot"] = serde_json::json!(slot);
+    }
+    body
+}
+
+/// `POST /invite/{notificationId}/response` body. Without a slot the
+/// `responseSlot` key is left out, as OyasumiVR's
+/// `declineInviteOrInviteRequest` does: `{}`.
+fn response_body(slot: Option<u32>) -> Value {
+    match slot {
+        Some(slot) => serde_json::json!({ "responseSlot": slot }),
+        None => serde_json::json!({}),
     }
 }
 
@@ -690,11 +801,44 @@ mod tests {
             status: None,
             status_description: None,
             limiter: RateLimiter::default(),
+            slots: SlotCache::default(),
         };
         api.observe_user(&serde_json::json!({ "status": "ask me", "statusDescription": "zzz" }));
         assert_eq!(api.observed_status(), (Some("ask me".into()), Some("zzz".into())));
         api.observe_user(&serde_json::json!({ "status": "busy" }));
         assert_eq!(api.observed_status(), (Some("busy".into()), Some("zzz".into())), "missing fields are kept");
+    }
+
+    #[test]
+    fn cooldown_fields_are_read_from_the_message_list() {
+        let v = serde_json::json!([
+            { "slot": 1, "message": "b", "canBeUpdated": false, "remainingCooldownMinutes": 42, "messageType": "response" },
+            { "slot": 0, "message": "a", "canBeUpdated": true, "remainingCooldownMinutes": 0 },
+            { "slot": 2, "message": "c" },
+        ]);
+        let m = parse_messages(v);
+        assert_eq!(m.iter().map(|m| m.slot).collect::<Vec<_>>(), vec![0, 1, 2], "sorted by slot");
+        assert_eq!((m[0].can_update, m[0].cooldown_minutes), (true, 0));
+        assert_eq!((m[1].can_update, m[1].cooldown_minutes), (false, 42));
+        assert_eq!((m[2].can_update, m[2].cooldown_minutes), (true, 0), "missing fields: editable");
+        // A single-object answer (one slot) parses too.
+        assert_eq!(parse_messages(serde_json::json!({ "slot": 5, "message": "x" })).len(), 1);
+    }
+
+    #[test]
+    fn without_a_slot_the_slot_key_is_left_out_like_oyasumivr() {
+        assert_eq!(response_body(Some(3)).to_string(), r#"{"responseSlot":3}"#);
+        assert_eq!(response_body(None).to_string(), "{}");
+        assert_eq!(invite_body("wrld_x:1", Some(0)), serde_json::json!({ "instanceId": "wrld_x:1", "messageSlot": 0 }));
+        assert_eq!(invite_body("wrld_x:1", None).to_string(), r#"{"instanceId":"wrld_x:1"}"#);
+    }
+
+    #[test]
+    fn message_updates_have_their_own_bucket() {
+        let mut l = RateLimiter::default();
+        assert_eq!((0..10).filter(|_| l.allow("messages", MESSAGES_LIST_PER_MIN)).count(), 6);
+        assert_eq!((0..10).filter(|_| l.allow("message_update", MESSAGES_UPDATE_PER_MIN)).count(), 6, "not eaten by list loads");
+        assert_eq!((0..10).filter(|_| l.allow("invite", 12)).count(), 3, "all within the global 15/min");
     }
 
     #[test]

@@ -78,9 +78,13 @@ export interface AutoAcceptConfig {
   max_players_enabled: boolean;
   max_players: number;
   invite_message_enabled: boolean;
-  invite_message_slot: number;
+  invite_message_slot: number; // `message` slot (0–11), preferred
+  /** What the invite message on accept should say (normalized); "" = unchecked. */
+  invite_message_text: string;
   decline_message_enabled: boolean;
-  decline_message_slot: number;
+  decline_message_slot: number; // `requestResponse` message slot (0–11), preferred
+  /** What the decline should say (normalized); "" = send the slot unchecked. */
+  decline_message_text: string;
 }
 export interface JoinNotifyConfig {
   enabled: boolean;
@@ -117,9 +121,13 @@ export interface SleepAutoReplyConfig {
   enabled: boolean;
   also_when_preparing: boolean;
   reply_to_invites: boolean;
-  invite_reply_slot: number; // `response` message slot (0–11)
+  invite_reply_slot: number; // `response` message slot (0–11), preferred
+  /** What the invite reply should say (normalized); "" = send the slot unchecked. */
+  invite_reply_text: string;
   reply_to_requests: boolean;
-  request_reply_slot: number; // `requestResponse` message slot (0–11)
+  request_reply_slot: number; // `requestResponse` message slot (0–11), preferred
+  /** What the invite-request reply should say (normalized); "" = unchecked. */
+  request_reply_text: string;
   audience: ReplyAudience;
   player_ids: string[];
 }
@@ -230,6 +238,41 @@ export interface InviteMessage {
   cooldown_minutes: number;
 }
 
+/** An automatic reply that answers with a message slot. */
+export type ReplyTarget = "invite_reply" | "request_reply" | "decline" | "invite_message";
+
+/** What the next reply will do with its slot (see `vrchat_reply_slot.rs`). */
+export type ReplyPlan =
+  | { kind: "unchecked"; slot: number }
+  | { kind: "use_preferred"; slot: number }
+  | { kind: "use_matching"; slot: number }
+  | { kind: "repair_preferred"; slot: number }
+  | { kind: "write_other"; slot: number }
+  | { kind: "blocked"; editable_at: number | null } // Unix seconds
+  | { kind: "unknown" };
+
+/** One reply's slot as last seen from VRChat. */
+export interface ReplyCheck {
+  target: ReplyTarget;
+  text: string; // normalized
+  slot: number;
+  messages: InviteMessage[];
+  checked_secs_ago: number | null;
+  slot_text: string | null;
+  matches: boolean | null;
+  plan: ReplyPlan;
+  error: string | null;
+}
+
+/** A reply / accept that went out without its message because its slot's text
+ * couldn't be put back. */
+export interface ReplyWarning {
+  target: ReplyTarget;
+  message: string;
+  at: number; // Unix seconds
+  slot_free_at: number | null; // Unix seconds
+}
+
 export interface State {
   sleep_phase: SleepPhase;
   player_count: number;
@@ -242,6 +285,7 @@ export interface State {
   alarm_active: boolean;
   overlay_running: boolean;
   performance: PerformanceState;
+  vrchat_reply_warnings: ReplyWarning[];
 }
 
 export interface PerformanceState {

@@ -10,6 +10,19 @@
   const login = $derived(app.vrchatLogin);
   // A vrctl problem from the Performance automation (missing binary, failed call).
   const perfError = $derived(app.state?.performance?.error ?? null);
+  // Automatic replies / accepts that went out without their message because
+  // the slot's text changed and couldn't be put back yet.
+  const replyWarnings = $derived(app.state?.vrchat_reply_warnings ?? []);
+  const replyWarningTitle = $derived(
+    replyWarnings
+      .map((w) => {
+        const free = w.slot_free_at
+          ? ` (a slot frees up at ${new Date(w.slot_free_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})`
+          : "";
+        return w.message + free;
+      })
+      .join("\n"),
+  );
 </script>
 
 <footer class="bar glass-strong">
@@ -33,6 +46,21 @@
     <button class="item state-layer perf-err" title={perfError} onclick={() => goTo("performance")}>
       <span class="dot warn"></span>
       Performance: vrctl problem
+    </button>
+  {/if}
+
+  {#if replyWarnings.length}
+    <button
+      class="item state-layer perf-err"
+      title={replyWarningTitle}
+      onclick={() =>
+        goTo(
+          "vrchat",
+          replyWarnings.every((w) => w.target === "decline" || w.target === "invite_message") ? "autoaccept" : "sleepreply",
+        )}
+    >
+      <span class="dot warn"></span>
+      {replyWarnings.length === 1 ? "Auto-reply sent without message" : `${replyWarnings.length} auto-replies sent without message`}
     </button>
   {/if}
 
