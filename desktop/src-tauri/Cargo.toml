@@ -26,6 +26,9 @@ mdns-sd = "0.20"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 libmonado = { git = "https://github.com/wayvr-org/libmonado-rs.git", rev = "6f66b26930c24a8a2fc57ddcd85704784894c750", version = "1.6.0" }
 nemurixr-core = { path = "../../crates/core" }
+# Sandboxed event scripts (Scripts tab).
+nemurixr-scripting = { path = "../../crates/scripting" }
+if-addrs = "0.15"
 # Display color temperature: libmonado's color-gain API (1.13) looked up at
 # runtime from the same libmonado.so the `libmonado` crate loads.
 libloading = "0.8"

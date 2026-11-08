@@ -21,7 +21,7 @@ use nemurixr_core::config::ReplySlotConfig;
 
 use crate::vrchat_reply_slot::{self as reply_slot, Messages, NoSlot, Others, Ready, ReplyCheck, SlotCache, WriteError};
 
-const API: &str = "https://api.vrchat.cloud/api/1";
+pub(crate) const API: &str = "https://api.vrchat.cloud/api/1";
 const KEYRING_SERVICE: &str = "NemuriXR";
 const KEY_AUTH: &str = "vrchat_auth";
 const KEY_2FA: &str = "vrchat_twofactor";
@@ -618,6 +618,20 @@ fn response_body(slot: Option<u32>) -> Value {
     match slot {
         Some(slot) => serde_json::json!({ "responseSlot": slot }),
         None => serde_json::json!({}),
+    }
+}
+
+impl Api {
+    /// Gate one read made on behalf of the scripting host (favourites,
+    /// current status): hands out the client + session cookie so the request
+    /// runs without holding the Api lock, counted against its own per-minute
+    /// `bucket`. None when signed out or rate-limited. The cookie stays in
+    /// the backend — scripts only ever see the parsed result.
+    pub(crate) fn read_gate(&mut self, bucket: &'static str, cap: usize) -> Option<(Client, String)> {
+        if self.auth_cookie.is_none() || self.user_id.is_none() || !self.limiter.allow_own(bucket, cap) {
+            return None;
+        }
+        Some((self.client.clone(), self.cookie_header()))
     }
 }
 

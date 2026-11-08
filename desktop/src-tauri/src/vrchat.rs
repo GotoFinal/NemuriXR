@@ -10,7 +10,7 @@
 //  - Joining a world dumps everyone already present as `OnPlayerJoined` (seen ~9s
 //    after the room join), so we suppress sounds for a grace period after a room
 //    join to avoid ringing for that burst.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -86,6 +86,10 @@ struct Watcher {
     local_name: Option<String>,
     suppress_until: Option<Instant>,
     live: bool, // false during the initial catch-up read of a file (no sounds)
+    /// Display names by player key (for scripts' `players()`).
+    names: HashMap<String, String>,
+    /// Live events for the event scripts, drained after each line.
+    script_events: Vec<nemurixr_scripting::Event>,
 }
 
 impl Watcher {
@@ -152,12 +156,26 @@ impl Watcher {
             }
             let was_alone = self.remote_count() == 0;
             let is_new = self.players.insert(key.clone());
+            if is_new {
+                self.names.insert(key.clone(), display_name(arg));
+                if self.live {
+                    let p = self.script_player(&key);
+                    self.script_events.push(nemurixr_scripting::Event::PlayerJoined(p));
+                }
+            }
             if is_new && self.live && !self.is_self(&key) && !self.suppressed() {
                 return Some(Notify { is_join: true, alone: was_alone, key });
             }
         } else if rest.starts_with("OnPlayerLeft ") && !rest.starts_with("OnPlayerLeftRoom") {
             let key = player_key(&rest["OnPlayerLeft ".len()..]);
             let removed = self.players.remove(&key);
+            if removed && self.live {
+                let p = self.script_player(&key);
+                self.script_events.push(nemurixr_scripting::Event::PlayerLeft(p));
+            }
+            if removed {
+                self.names.remove(&key);
+            }
             if removed && self.live && !self.is_self(&key) && !self.suppressed() {
                 let now_alone = self.remote_count() == 0;
                 return Some(Notify { is_join: false, alone: now_alone, key });
@@ -165,7 +183,17 @@ impl Watcher {
         } else if let Some(room) = rest.strip_prefix("Joining or Creating Room: ") {
             self.world = Some(room.trim().to_string());
             self.players.clear();
+            self.names.clear();
             self.suppress_until = Some(Instant::now() + JOIN_GRACE);
+            if self.live {
+                let instance = self.instance.clone().unwrap_or_default();
+                self.script_events.push(nemurixr_scripting::Event::WorldChanged {
+                    world_id: instance.split(':').next().unwrap_or("").to_string(),
+                    instance,
+                    world_name: room.trim().to_string(),
+                    left: false,
+                });
+            }
         } else if let Some(loc) = rest.strip_prefix("Joining ") {
             // "Joining wrld_xxx:12345~region(eu)" — the full instance location.
             if loc.starts_with("wrld_") {
@@ -175,8 +203,39 @@ impl Watcher {
             self.world = None;
             self.instance = None;
             self.players.clear();
+            self.names.clear();
+            if self.live {
+                self.script_events.push(left_world_event());
+            }
         }
         None
+    }
+
+    /// A roster entry as scripts see it.
+    fn script_player(&self, key: &str) -> nemurixr_scripting::Player {
+        nemurixr_scripting::Player {
+            name: self.names.get(key).cloned().unwrap_or_else(|| key.to_string()),
+            user_id: key.starts_with("usr_").then(|| key.to_string()),
+            is_local: self.is_self(key),
+        }
+    }
+}
+
+fn left_world_event() -> nemurixr_scripting::Event {
+    nemurixr_scripting::Event::WorldChanged {
+        world_id: String::new(),
+        instance: String::new(),
+        world_name: String::new(),
+        left: true,
+    }
+}
+
+/// `DisplayName (usr_xxxx)` → `DisplayName`.
+fn display_name(s: &str) -> String {
+    let s = s.trim();
+    match s.rfind(" (") {
+        Some(p) if s.ends_with(')') => s[..p].trim().to_string(),
+        _ => s.to_string(),
     }
 }
 
@@ -190,6 +249,9 @@ fn watch_loop(engine: Arc<Mutex<Engine>>) {
         if newest != current {
             current = newest;
             offset = 0;
+            if w.live && w.world.is_some() {
+                crate::script_host::emit(left_world_event()); // VRChat restarted
+            }
             w.reset_session();
             publish(&engine, &w);
         }
@@ -205,6 +267,8 @@ fn watch_loop(engine: Arc<Mutex<Engine>>) {
                 w.world = None;
                 w.instance = None;
                 w.players.clear();
+                w.names.clear();
+                crate::script_host::emit(left_world_event());
                 log::info!("VRChat process gone and log idle for {STALE:?}; treating as not in a world");
             }
             publish(&engine, &w);
@@ -284,6 +348,9 @@ fn read_new(path: &Path, offset: &mut u64, w: &mut Watcher, engine: &Arc<Mutex<E
                         sound::play_notification(if ev.is_join { "join" } else { "leave" }, &snd);
                     }
                 }
+                for ev in w.script_events.drain(..) {
+                    crate::script_host::emit(ev);
+                }
             }
             Err(_) => break,
         }
@@ -307,6 +374,8 @@ fn player_key(s: &str) -> String {
 
 fn publish(engine: &Arc<Mutex<Engine>>, w: &Watcher) {
     engine.lock().unwrap().set_vrchat(w.world.clone(), w.instance.clone(), w.player_count());
+    let players = if w.world.is_some() { w.players.iter().map(|k| w.script_player(k)).collect() } else { Vec::new() };
+    crate::script_host::set_roster(players, w.local_id.clone(), w.local_name.clone());
 }
 
 #[cfg(test)]
@@ -363,6 +432,48 @@ mod tests {
         let ev = w.process_line(r#"x [Behaviour] OnPlayerLeft Friend (usr_friend)"#).expect("notify");
         assert!(!ev.is_join && ev.alone);
         assert_eq!(w.player_count(), 1);
+    }
+
+    #[test]
+    fn live_lines_become_script_events() {
+        use nemurixr_scripting::{Event, Player};
+        let mut w = Watcher::default();
+        // Catch-up (not live): state only, no events.
+        w.process_line(r#"x User Authenticated: Me (usr_me)"#);
+        w.process_line(r#"x [Behaviour] Joining wrld_abc:123~private(usr_me)"#);
+        w.process_line(r#"x [Behaviour] Joining or Creating Room: Home"#);
+        w.process_line(r#"x [Behaviour] OnPlayerJoined Old Friend (usr_old)"#);
+        assert!(w.script_events.is_empty());
+        w.live = true;
+        w.process_line(r#"x [Behaviour] OnPlayerJoined Me (usr_me)"#);
+        w.process_line(r#"x [Behaviour] OnPlayerJoined Some One (usr_1)"#);
+        w.process_line(r#"x [Behaviour] OnPlayerJoined Some One (usr_1)"#); // duplicate
+        w.process_line(r#"x [Behaviour] OnPlayerJoined NoIdPlayer"#);
+        w.process_line(r#"x [Behaviour] OnPlayerLeft Some One (usr_1)"#);
+        w.process_line(r#"x [Behaviour] OnPlayerLeft Never Here (usr_x)"#);
+        let mut roster: Vec<_> = w.players.iter().map(|k| w.script_player(k)).collect();
+        roster.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(roster.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Me", "NoIdPlayer", "Old Friend"]);
+        w.process_line(r#"x [Behaviour] OnLeftRoom"#);
+        w.process_line(r#"x [Behaviour] Joining wrld_def:9~region(eu)"#);
+        w.process_line(r#"x [Behaviour] Joining or Creating Room: Deep Sleep"#);
+        let p = |n: &str, id: Option<&str>, local| Player { name: n.into(), user_id: id.map(Into::into), is_local: local };
+        assert_eq!(
+            w.script_events,
+            vec![
+                Event::PlayerJoined(p("Me", Some("usr_me"), true)),
+                Event::PlayerJoined(p("Some One", Some("usr_1"), false)),
+                Event::PlayerJoined(p("NoIdPlayer", None, false)),
+                Event::PlayerLeft(p("Some One", Some("usr_1"), false)),
+                left_world_event(),
+                Event::WorldChanged {
+                    world_id: "wrld_def".into(),
+                    instance: "wrld_def:9~region(eu)".into(),
+                    world_name: "Deep Sleep".into(),
+                    left: false
+                },
+            ]
+        );
     }
 
     #[test]

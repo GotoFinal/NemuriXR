@@ -25,12 +25,15 @@ mod audio;
 mod brightness;
 mod display_gain;
 mod osc;
+mod osc_input;
 mod oscquery;
 mod overlay_launcher;
 mod perf;
 mod quick;
 mod safety_net;
 mod schedule;
+mod script_host;
+mod script_vrchat;
 mod sound;
 mod trackers;
 mod udev;
@@ -330,6 +333,7 @@ impl Engine {
         // VRChat status (sleep status) follows the phase from the status loop
         // in `vrchat_feature`; the invite auto-reply checks the phase per
         // notification.
+        script_host::emit_phase(prev_phase, phase, _trigger);
     }
 
     /// Run the user's command for `phase` (via `sh -c`), if enabled and non-empty.
@@ -477,6 +481,7 @@ fn get_config(engine: tauri::State<Shared>) -> Config {
 #[tauri::command]
 fn set_config(engine: tauri::State<Shared>, mut config: Config) {
     let mut g = engine.lock().unwrap();
+    script_host::keep_scripting(&g.config, &mut config);
     // The live color temperature is the engine's (the UI's copy may be stale).
     config.headset.color_temperature = g.config.headset.color_temperature;
     g.apply_config(config);
@@ -767,6 +772,8 @@ pub fn run() {
     // VRChat automation engine: pipeline websocket (auto-accept, sleep auto-reply)
     // + status automations (player count, sleep phase).
     vrchat_feature::spawn(engine.clone(), vrc.clone());
+    // Sandboxed event scripts (~/.config/nemurixr/scripts) + their OSC input.
+    let scripts = script_host::spawn(engine.clone(), vrc.clone());
 
     // Auto-launch the in-headset overlay when a Monado session starts.
     let overlay_child: OverlayChild = Arc::new(Mutex::new(None));
@@ -842,6 +849,7 @@ pub fn run() {
         .manage(engine)
         .manage(vrc)
         .manage(overlay_child)
+        .manage(scripts)
         .invoke_handler(tauri::generate_handler![
             get_config,
             set_config,
@@ -871,7 +879,17 @@ pub fn run() {
             vrchat_refresh_friends,
             vrchat_messages,
             vrchat_reply_check,
-            vrchat_update_message
+            vrchat_update_message,
+            script_host::scripts_overview,
+            script_host::scripts_set_enabled,
+            script_host::scripts_set_master,
+            script_host::scripts_set_commands,
+            script_host::scripts_set_osc_input,
+            script_host::scripts_reload,
+            script_host::scripts_log,
+            script_host::scripts_open_folder,
+            script_host::scripts_read,
+            script_host::scripts_write
         ])
         .setup(|app| {
             // System tray: left-click opens the window; the menu has Open + Quit.
@@ -936,6 +954,7 @@ pub fn run() {
 /// close-to-tray, and termination signals.
 fn quit_app(app: &tauri::AppHandle) {
     Engine::restore_performance_on_quit(&app.state::<Shared>());
+    app.state::<script_host::Scripts>().stop_all();
     overlay_launcher::stop(&app.state::<OverlayChild>());
     app.exit(0);
 }

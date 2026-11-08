@@ -1,0 +1,469 @@
+// Glue between the engine and the sandboxed event scripts
+// (`nemurixr-scripting`): the `ScriptHost` the scripts call into, the global
+// event entry point other modules use (`emit`, `set_roster`), the supervisor
+// that keeps scripts and OSC input in step with the config, and the Tauri
+// commands behind the Scripts tab.
+//
+// Locking: the script manager calls `script_enabled`/`disable_script` while it
+// holds its own lock, and `set_phase` emits events while holding the engine
+// lock — so the host keeps its own copy of the scripting config (updated by
+// the commands here) instead of locking the engine from those two calls.
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use rosc::{OscMessage, OscPacket, OscType};
+use serde::Serialize;
+
+use nemurixr_core::scripting::{NamedCommand, OscInputConfig, ScriptingConfig};
+use nemurixr_core::{SleepPhase, SleepTrigger};
+use nemurixr_scripting::chatbox::{self, Decision, Limiter};
+use nemurixr_scripting::{
+    Event, EventKind, Limits, LogLine, Me, MyStatus, OscValue, ParamType, Player, ScriptHost, ScriptInfo, ScriptManager,
+};
+
+use crate::osc_input::{OscInput, OscInputStatus};
+use crate::script_vrchat::{Favorites, StatusCache};
+use crate::vrchat_api::SharedApi;
+use crate::Engine;
+
+type Shared = Arc<Mutex<Engine>>;
+
+static MANAGER: OnceLock<Arc<ScriptManager>> = OnceLock::new();
+static ROSTER: Mutex<Roster> = Mutex::new(Roster { players: Vec::new(), local_id: None, local_name: None });
+
+/// The VRChat log watcher's view of the instance.
+struct Roster {
+    players: Vec<Player>,
+    local_id: Option<String>,
+    local_name: Option<String>,
+}
+
+/// Hand an event to the running scripts (no-op before startup / without scripts).
+pub fn emit(event: Event) {
+    if let Some(m) = MANAGER.get() {
+        m.emit(event);
+    }
+}
+
+/// A sleep phase change, from `Engine::set_phase`.
+pub fn emit_phase(old: SleepPhase, new: SleepPhase, trigger: SleepTrigger) {
+    emit(Event::SleepPhase { old: phase_str(old).into(), new: phase_str(new).into(), trigger: trigger_str(trigger).into() });
+}
+
+/// The instance roster + local user, from the VRChat log watcher.
+pub fn set_roster(players: Vec<Player>, local_id: Option<String>, local_name: Option<String>) {
+    let mut r = ROSTER.lock().unwrap();
+    r.players = players;
+    r.local_id = local_id;
+    r.local_name = local_name;
+}
+
+fn phase_str(p: SleepPhase) -> &'static str {
+    match p {
+        SleepPhase::Awake => "awake",
+        SleepPhase::Prepare => "prepare",
+        SleepPhase::Sleep => "sleep",
+    }
+}
+
+fn trigger_str(t: SleepTrigger) -> &'static str {
+    match t {
+        SleepTrigger::Manual => "manual",
+        SleepTrigger::Schedule => "schedule",
+        SleepTrigger::Detection => "detection",
+    }
+}
+
+/// `<XDG config>/nemurixr/scripts`, next to config.json.
+pub fn scripts_dir() -> PathBuf {
+    let cfg = nemurixr_core::config::config_path();
+    PathBuf::from(cfg).parent().map(|p| p.join("scripts")).unwrap_or_else(|| PathBuf::from("scripts"))
+}
+
+/// What a script can reach. See `ScriptHost` for the contract.
+pub struct AppHost {
+    engine: Shared,
+    api: SharedApi,
+    osc_in: Arc<OscInput>,
+    cfg: RwLock<ScriptingConfig>,
+    /// Scripts the manager asked to switch off (persisted by the supervisor).
+    pending_disable: Mutex<Vec<String>>,
+    send_sock: Option<UdpSocket>,
+    chat: Arc<Mutex<ChatState>>,
+    favorites: Mutex<Favorites>,
+    status: Mutex<StatusCache>,
+    signed_in: Mutex<bool>,
+    command_last: Mutex<HashMap<String, Instant>>,
+}
+
+#[derive(Default)]
+struct ChatState {
+    limiter: Limiter,
+    pending: Option<String>,
+    scheduled: bool,
+}
+
+/// One command per name at most this often.
+const COMMAND_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+impl AppHost {
+    fn osc_target(&self) -> Option<SocketAddr> {
+        let g = self.engine.lock().unwrap();
+        crate::osc::resolve_target(&g.config.osc, g.osc_target)
+    }
+
+    fn send_osc(&self, addr: &str, args: Vec<OscType>) {
+        let (Some(sock), Some(target)) = (self.send_sock.as_ref(), self.osc_target()) else {
+            log::debug!("scripts: no OSC target; {addr} not sent");
+            return;
+        };
+        let packet = OscPacket::Message(OscMessage { addr: addr.to_string(), args });
+        match rosc::encoder::encode(&packet) {
+            Ok(buf) => {
+                if let Err(e) = sock.send_to(&buf, target) {
+                    log::warn!("scripts: OSC send {addr} -> {target}: {e}");
+                }
+            }
+            Err(e) => log::warn!("scripts: OSC encode {addr}: {e}"),
+        }
+    }
+
+    fn signed_in(&self) -> bool {
+        // Don't wait behind a slow API call holding the lock.
+        match self.api.try_lock() {
+            Ok(a) => {
+                let v = a.user_id.is_some();
+                *self.signed_in.lock().unwrap() = v;
+                v
+            }
+            Err(_) => *self.signed_in.lock().unwrap(),
+        }
+    }
+
+    fn set_cfg(&self, f: impl FnOnce(&mut ScriptingConfig)) {
+        let snapshot = {
+            let mut c = self.cfg.write().unwrap();
+            f(&mut c);
+            c.clone()
+        };
+        let mut g = self.engine.lock().unwrap();
+        g.config.scripting = snapshot;
+        g.config.save();
+    }
+
+    fn chat_send(&self, text: &str) {
+        self.send_osc("/chatbox/input", vec![OscType::String(text.to_string()), OscType::Bool(true), OscType::Bool(false)]);
+    }
+}
+
+impl ScriptHost for AppHost {
+    fn sleep_phase(&self) -> String {
+        phase_str(self.engine.lock().unwrap().state.sleep_phase).to_string()
+    }
+
+    fn me(&self) -> Me {
+        let (rid, rname) = {
+            let r = ROSTER.lock().unwrap();
+            (r.local_id.clone(), r.local_name.clone())
+        };
+        let signed_in = self.signed_in();
+        let (aid, aname) = match self.api.try_lock() {
+            Ok(a) => (a.user_id.clone(), a.username.clone()),
+            Err(_) => (None, None),
+        };
+        Me { id: rid.or(aid).unwrap_or_default(), name: rname.or(aname).unwrap_or_default(), signed_in }
+    }
+
+    fn players(&self) -> Vec<Player> {
+        ROSTER.lock().unwrap().players.clone()
+    }
+
+    fn param(&self, name: &str) -> Option<(ParamType, OscValue)> {
+        self.osc_in.lookup(name)
+    }
+
+    fn send_param(&self, name: &str, value: OscValue) {
+        let arg = match value {
+            OscValue::Bool(b) => OscType::Bool(b),
+            OscValue::Int(i) => OscType::Int(i),
+            OscValue::Float(f) => OscType::Float(f),
+        };
+        self.send_osc(&format!("{}{name}", nemurixr_scripting::oscquery::PARAMS_PREFIX), vec![arg]);
+        // VRChat doesn't echo what it receives; remember what we set.
+        self.osc_in.params.observe(name, value);
+    }
+
+    fn chatbox(&self, text: &str) -> bool {
+        let text = chatbox::clamp_text(text);
+        let mut st = self.chat.lock().unwrap();
+        match st.limiter.decide(Instant::now()) {
+            Decision::Now => {
+                st.pending = None;
+                drop(st);
+                self.chat_send(&text);
+            }
+            Decision::At(when) => {
+                st.pending = Some(text); // a newer message replaces a held one
+                if !st.scheduled {
+                    st.scheduled = true;
+                    let chat = self.chat.clone();
+                    let sock = self.send_sock.as_ref().and_then(|s| s.try_clone().ok());
+                    let target = self.osc_target();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(when.saturating_duration_since(Instant::now()));
+                        let text = {
+                            let mut st = chat.lock().unwrap();
+                            st.scheduled = false;
+                            st.limiter.sent(Instant::now());
+                            st.pending.take()
+                        };
+                        if let (Some(text), Some(sock), Some(target)) = (text, sock, target) {
+                            let p = OscPacket::Message(OscMessage {
+                                addr: "/chatbox/input".into(),
+                                args: vec![OscType::String(text), OscType::Bool(true), OscType::Bool(false)],
+                            });
+                            if let Ok(buf) = rosc::encoder::encode(&p) {
+                                let _ = sock.send_to(&buf, target);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        true
+    }
+
+    fn is_favorite(&self, user_id: &str, group: &str) -> bool {
+        if !user_id.starts_with("usr_") {
+            return false;
+        }
+        let mut f = self.favorites.lock().unwrap();
+        f.ensure_fresh(&self.api);
+        f.contains(user_id, group)
+    }
+
+    fn my_status(&self) -> MyStatus {
+        self.status.lock().unwrap().get(&self.api)
+    }
+
+    fn run_command(&self, name: &str) -> Result<(), String> {
+        let cmd = {
+            let c = self.cfg.read().unwrap();
+            c.command(name).map(str::to_string)
+        };
+        let Some(cmd) = cmd else {
+            return Err("no command with that name (add it under Scripts → Commands)".into());
+        };
+        {
+            let mut last = self.command_last.lock().unwrap();
+            let now = Instant::now();
+            if last.get(name).is_some_and(|t| now.duration_since(*t) < COMMAND_MIN_INTERVAL) {
+                return Err("ran less than a second ago; skipped".into());
+            }
+            last.insert(name.to_string(), now);
+        }
+        std::thread::spawn(move || match std::process::Command::new("sh").arg("-c").arg(&cmd).spawn() {
+            Ok(mut child) => {
+                let _ = child.wait();
+            }
+            Err(e) => log::warn!("script command failed to start: {e}"),
+        });
+        Ok(())
+    }
+
+    fn script_enabled(&self, file: &str) -> bool {
+        self.cfg.read().unwrap().script_enabled(file)
+    }
+
+    fn disable_script(&self, file: &str) {
+        self.cfg.write().unwrap().scripts.insert(file.to_string(), false);
+        self.pending_disable.lock().unwrap().push(file.to_string());
+    }
+}
+
+/// Managed by Tauri for the Scripts tab.
+pub struct Scripts {
+    pub manager: Arc<ScriptManager>,
+    host: Arc<AppHost>,
+    osc_in: Arc<OscInput>,
+}
+
+impl Scripts {
+    /// On quit: stop scripts (waiting briefly so held `#` parameters are
+    /// restored), then the OSC input / OSCQuery advertisement.
+    pub fn stop_all(&self) {
+        self.manager.shutdown(Duration::from_millis(500));
+        self.osc_in.stop();
+    }
+}
+
+/// Create the manager (and the empty scripts folder), and start the
+/// supervisor (rescans once a second; OSC input runs while any script does).
+pub fn spawn(engine: Shared, api: SharedApi) -> Scripts {
+    let cfg = engine.lock().unwrap().config.scripting.clone();
+    let osc_in = OscInput::new(Arc::new(emit));
+    let host = Arc::new(AppHost {
+        engine: engine.clone(),
+        api,
+        osc_in: osc_in.clone(),
+        cfg: RwLock::new(cfg),
+        pending_disable: Mutex::new(Vec::new()),
+        send_sock: UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok(),
+        chat: Arc::new(Mutex::new(ChatState::default())),
+        favorites: Mutex::new(Favorites::default()),
+        status: Mutex::new(StatusCache::default()),
+        signed_in: Mutex::new(false),
+        command_last: Mutex::new(HashMap::new()),
+    });
+    let manager = ScriptManager::new(scripts_dir(), host.clone(), Limits::default());
+    manager.ensure_dir();
+    let _ = MANAGER.set(manager.clone());
+
+    let (m, h, o) = (manager.clone(), host.clone(), osc_in.clone());
+    std::thread::Builder::new()
+        .name("scripts".into())
+        .spawn(move || loop {
+            m.tick();
+            let disabled: Vec<String> = std::mem::take(&mut *h.pending_disable.lock().unwrap());
+            if !disabled.is_empty() {
+                h.set_cfg(|_| {}); // the cache already has them off; persist
+            }
+            if m.any_running(None) {
+                let cfg = h.cfg.read().unwrap().osc_input.clone();
+                o.ensure_started(&cfg);
+                o.want_osc_events.store(m.any_running(Some(EventKind::Osc)), Ordering::Relaxed);
+            } else {
+                o.stop();
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        })
+        .ok();
+    Scripts { manager, host, osc_in }
+}
+
+/// The incoming config's scripting section is ignored: scripts are switched
+/// through the commands below, and the frontend's copy may be stale.
+pub fn keep_scripting(engine_cfg: &nemurixr_core::Config, incoming: &mut nemurixr_core::Config) {
+    incoming.scripting = engine_cfg.scripting.clone();
+}
+
+// ---- Tauri commands -------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct ScriptsOverview {
+    dir: String,
+    enabled: bool,
+    scripts: Vec<ScriptInfo>,
+    commands: Vec<NamedCommand>,
+    osc_input: OscInputConfig,
+    osc_status: OscInputStatus,
+    signed_in: bool,
+}
+
+fn check_name(file: &str) -> Result<(), String> {
+    if nemurixr_scripting::valid_script_name(file) {
+        Ok(())
+    } else {
+        Err("Script names use letters, digits, - _ . and end in .lua (or .luau)".into())
+    }
+}
+
+#[tauri::command]
+pub fn scripts_overview(s: tauri::State<Scripts>) -> ScriptsOverview {
+    let cfg = s.host.cfg.read().unwrap().clone();
+    ScriptsOverview {
+        dir: s.manager.dir().display().to_string(),
+        enabled: cfg.enabled,
+        scripts: s.manager.list(),
+        commands: cfg.commands,
+        osc_input: cfg.osc_input,
+        osc_status: s.osc_in.status(),
+        signed_in: s.host.signed_in(),
+    }
+}
+
+#[tauri::command]
+pub fn scripts_set_enabled(s: tauri::State<Scripts>, file: String, enabled: bool) -> Result<(), String> {
+    check_name(&file)?;
+    s.host.set_cfg(|c| {
+        c.scripts.insert(file, enabled);
+    });
+    s.manager.tick();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn scripts_set_master(s: tauri::State<Scripts>, enabled: bool) {
+    s.host.set_cfg(|c| c.enabled = enabled);
+    s.manager.tick();
+}
+
+#[tauri::command]
+pub fn scripts_set_commands(s: tauri::State<Scripts>, commands: Vec<NamedCommand>) -> Vec<NamedCommand> {
+    let clean = ScriptingConfig::sanitize_commands(commands);
+    let out = clean.clone();
+    s.host.set_cfg(|c| c.commands = clean);
+    out
+}
+
+#[tauri::command]
+pub fn scripts_set_osc_input(s: tauri::State<Scripts>, osc_input: OscInputConfig) {
+    s.host.set_cfg(|c| c.osc_input = osc_input);
+}
+
+#[tauri::command]
+pub fn scripts_reload(s: tauri::State<Scripts>, file: Option<String>) -> Result<(), String> {
+    if let Some(f) = &file {
+        check_name(f)?;
+    }
+    s.manager.reload(file.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn scripts_log(s: tauri::State<Scripts>, since: u64) -> Vec<LogLine> {
+    s.manager.log().since(since)
+}
+
+#[tauri::command]
+pub fn scripts_open_folder(s: tauri::State<Scripts>) -> Result<(), String> {
+    let dir = s.manager.dir().to_path_buf();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    tauri_plugin_opener::open_path(dir, None::<&str>).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn scripts_read(s: tauri::State<Scripts>, file: String) -> Result<String, String> {
+    check_name(&file)?;
+    let path = s.manager.dir().join(&file);
+    let md = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    if !md.is_file() || md.len() > nemurixr_scripting::MAX_SCRIPT_BYTES {
+        return Err("Not a script file (or too large)".into());
+    }
+    std::fs::read_to_string(path).map_err(|e| e.to_string())
+}
+
+/// Save a script (creating it if new — new scripts start disabled). Written
+/// to a temp file and renamed, so a running script never reads half a file.
+#[tauri::command]
+pub fn scripts_write(s: tauri::State<Scripts>, file: String, text: String) -> Result<(), String> {
+    check_name(&file)?;
+    if text.len() as u64 > nemurixr_scripting::MAX_SCRIPT_BYTES {
+        return Err("Script is too large".into());
+    }
+    let dir = s.manager.dir();
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let path = dir.join(&file);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
+        return Err("Not a regular file".into());
+    }
+    let tmp = dir.join(format!(".{file}.tmp"));
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    s.manager.tick();
+    Ok(())
+}
