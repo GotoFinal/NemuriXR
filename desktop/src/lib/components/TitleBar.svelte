@@ -107,4 +107,21 @@
     align-items: center;
     gap: 12px;
   }
+  /* Narrow windows: tighter tabs so all of them fit down to the 900 px minimum. */
+  @media (max-width: 1080px) {
+    .bar {
+      gap: 10px;
+    }
+    .tabs {
+      gap: 2px;
+    }
+    .tab {
+      padding: 0 10px;
+    }
+  }
+  @media (max-width: 960px) {
+    .ver {
+      display: none;
+    }
+  }
 </style>

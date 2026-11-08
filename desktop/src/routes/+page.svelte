@@ -13,6 +13,7 @@
   import AudioView from "$lib/views/AudioView.svelte";
   import PerformanceView from "$lib/views/PerformanceView.svelte";
   import OscView from "$lib/views/OscView.svelte";
+  import ScriptsView from "$lib/views/ScriptsView.svelte";
   import JoinNotifications from "$lib/views/vrchat/JoinNotifications.svelte";
   import AutoAccept from "$lib/views/vrchat/AutoAccept.svelte";
   import StatusAutomations from "$lib/views/vrchat/StatusAutomations.svelte";
@@ -56,6 +57,7 @@
       ],
     },
     { id: "osc", label: "OSC" },
+    { id: "scripts", label: "Scripts" },
     {
       id: "settings",
       label: "Settings",
@@ -151,6 +153,8 @@
           <AudioView />
         {:else if active === "performance"}
           <PerformanceView />
+        {:else if active === "scripts"}
+          <ScriptsView />
         {:else}
           <OscView />
         {/if}
