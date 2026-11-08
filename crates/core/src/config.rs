@@ -39,6 +39,8 @@ pub struct Config {
     /// Night profiles: named bundles of the social settings (who can join you,
     /// how your status follows the room, join sounds) to pick from at bedtime.
     pub profiles: Vec<NightProfile>,
+    /// Sandboxed event scripts (desktop-only; see `scripting`).
+    pub scripting: crate::scripting::ScriptingConfig,
     // There is deliberately no stored file path: a path field that could be
     // deserialized (e.g. from a config received over IPC or a hand-edited file)
     // would let whoever supplies the JSON choose where `save()` writes. `save()`
@@ -1068,6 +1070,7 @@ impl Default for Config {
             performance: PerformanceConfig::default(),
             headset: HeadsetConfig::default(),
             profiles: Vec::new(),
+            scripting: crate::scripting::ScriptingConfig::default(),
         }
     }
 }

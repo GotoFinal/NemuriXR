@@ -5,12 +5,14 @@
 //! - [`state`] — a live runtime snapshot the overlay publishes.
 //! - [`ipc`] — Unix-socket protocol (server `serve` + `Client`).
 //! - [`perf`] — planning the per-phase `vrctl` performance changes.
+//! - [`scripting`] — settings for the sandboxed event scripts.
 //! - [`color_temperature`] — Kelvin → RGB display gains (OyasumiVR's curve).
 
 pub mod color_temperature;
 pub mod config;
 pub mod ipc;
 pub mod perf;
+pub mod scripting;
 pub mod state;
 
 pub use config::Config;

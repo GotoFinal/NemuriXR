@@ -1,0 +1,15 @@
+[package]
+name = "nemurixr-scripting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sandboxed Luau event scripts for NemuriXR"
+
+[dependencies]
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Luau, built from the bundled sources (never a system library). Each script
+# gets its own Lua state, created and used only on that script's thread, so
+# mlua's `send` feature isn't needed.
+mlua = { version = "0.12.2", features = ["luau", "vendored"] }

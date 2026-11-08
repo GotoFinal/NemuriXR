@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/overlay"]
+members = ["crates/core", "crates/overlay", "crates/scripting"]
 # The Tauri desktop app (desktop/src-tauri) is its own workspace so its heavy
 # web/webkit dependency tree stays out of the always-on overlay/core build.
 exclude = ["desktop"]
