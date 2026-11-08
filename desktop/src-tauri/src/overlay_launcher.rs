@@ -4,11 +4,14 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::Engine;
 
 const POLL: Duration = Duration::from_secs(10);
+/// How long the overlay gets to release its input blocks and exit after
+/// SIGTERM before it's killed outright.
+const STOP_GRACE: Duration = Duration::from_secs(2);
 
 pub type OverlayChild = Arc<Mutex<Option<Child>>>;
 
@@ -107,7 +110,10 @@ pub fn spawn_watcher(engine: Arc<Mutex<Engine>>, child: OverlayChild) {
         let enabled = engine.lock().unwrap().auto_launch_overlay();
         {
             let mut slot = child.lock().unwrap();
-            if enabled && monado_present() && !running(&mut slot) {
+            // Reap an exited overlay every poll, not only while Monado is up,
+            // so it can't linger as a zombie while the runtime is stopped.
+            let alive = running(&mut slot);
+            if enabled && !alive && monado_present() {
                 *slot = spawn_overlay();
             }
         }
@@ -126,9 +132,36 @@ pub fn launch_now(child: &OverlayChild) -> bool {
     slot.is_some()
 }
 
-/// Stop the overlay (on desktop quit).
-pub fn kill(child: &OverlayChild) {
+/// Stop the overlay (on desktop quit): SIGTERM first so it can release the
+/// game-input blocks it set through libmonado (a SIGKILL would skip that and
+/// could leave VRChat without controller input), SIGKILL only if it hasn't
+/// exited within `STOP_GRACE`. Blocks the caller for at most that long.
+pub fn stop(child: &OverlayChild) {
     if let Some(mut c) = child.lock().unwrap().take() {
-        let _ = c.kill();
+        terminate(&mut c, STOP_GRACE);
     }
+}
+
+fn terminate(c: &mut Child, grace: Duration) {
+    if !matches!(c.try_wait(), Ok(None)) {
+        return; // already exited (and now reaped)
+    }
+    // The child is un-reaped, so its PID can't have been reused.
+    let Ok(pid) = libc::pid_t::try_from(c.id()) else { return };
+    if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            match c.try_wait() {
+                Ok(Some(status)) => {
+                    log::info!("overlay exited ({status})");
+                    return;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+        log::warn!("overlay didn't exit within {grace:?} of SIGTERM; killing it");
+    }
+    let _ = c.kill();
+    let _ = c.wait();
 }

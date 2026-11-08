@@ -29,6 +29,7 @@ mod toast;
 mod ui;
 
 use std::env;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -80,6 +81,31 @@ fn main() {
     }
 }
 
+/// Set by SIGTERM/SIGINT; the frame loop notices it and shuts down cleanly.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_stop_signal(_sig: libc::c_int) {
+    // Only an atomic store: async-signal-safe.
+    STOP.store(true, Ordering::SeqCst);
+}
+
+/// Route SIGTERM (the desktop app quitting) and SIGINT (Ctrl+C) to a clean
+/// exit, so the input blocks set through libmonado are released (`Blocker`)
+/// instead of possibly leaving the game without controller input.
+fn install_stop_handlers() {
+    // SAFETY: plain sigaction setup with a handler that only stores an atomic.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_stop_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::sigemptyset(&mut sa.sa_mask);
+        for sig in [libc::SIGTERM, libc::SIGINT] {
+            if libc::sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
+                log::warn!("couldn't install handler for signal {sig}");
+            }
+        }
+    }
+}
+
 /// Single-instance guard (flock): if another overlay holds the lock, exit. The
 /// returned file must stay alive for the process lifetime to hold the lock.
 fn acquire_singleton() -> Option<std::fs::File> {
@@ -103,6 +129,8 @@ fn run() -> Result<()> {
             return Ok(());
         }
     };
+
+    install_stop_handlers();
 
     let (mut xr, gpu) = overlay::session::init("NemuriXR")?;
     let curved = xr.curved;
@@ -178,6 +206,11 @@ fn run() -> Result<()> {
     let mut focused = false;
 
     loop {
+        if STOP.load(Ordering::SeqCst) {
+            log::info!("termination requested; releasing input blocks and exiting");
+            blocker.release();
+            return Ok(());
+        }
         while let Some(event) = xr.instance.poll_event(&mut events)? {
             use xr::Event::*;
             match event {

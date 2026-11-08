@@ -784,7 +784,7 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => show_main(app),
                     "quit" => {
-                        overlay_launcher::kill(&app.state::<OverlayChild>());
+                        overlay_launcher::stop(&app.state::<OverlayChild>());
                         app.exit(0);
                     }
                     _ => {}
@@ -811,7 +811,7 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.hide();
                 } else {
-                    overlay_launcher::kill(&app.state::<OverlayChild>());
+                    overlay_launcher::stop(&app.state::<OverlayChild>());
                     app.exit(0);
                 }
             }

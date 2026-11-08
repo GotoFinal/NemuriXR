@@ -39,6 +39,12 @@ impl Blocker {
         self.apply(block);
     }
 
+    /// Release any input block unconditionally (shutdown path).
+    pub fn release(&mut self) {
+        self.blocked = false;
+        self.apply(false);
+    }
+
     fn apply(&self, block: bool) {
         let Some(monado) = &self.monado else { return };
         let Ok(clients) = monado.clients() else { return };
