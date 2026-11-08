@@ -23,10 +23,12 @@ use nemurixr_core::{Config, SleepPhase, SleepPosition, SleepTrigger, State};
 
 mod audio;
 mod brightness;
+mod display_gain;
 mod osc;
 mod oscquery;
 mod overlay_launcher;
 mod perf;
+mod quick;
 mod safety_net;
 mod schedule;
 mod sound;
@@ -75,6 +77,9 @@ pub(crate) struct Engine {
     alarm: Option<sound::Alarm>,
     /// Per-phase render scale / fps cap / refresh rate via vrctl.
     perf: perf::Perf,
+    /// Quick controls (brightness / fan / color temperature) + the libmonado
+    /// color-gain connection.
+    quick: quick::Quick,
 }
 
 impl Engine {
@@ -101,6 +106,7 @@ impl Engine {
             friends: None,
             alarm: None,
             perf: perf::Perf::spawn(),
+            quick: quick::Quick::new(),
         }
     }
 
@@ -226,7 +232,8 @@ impl Engine {
         let fade_gen = self.fade_gen.clone();
         let to = (level.brightness, level.fan);
         let dur = level.transition_seconds;
-        std::thread::spawn(move || brightness::transition(backend, current, fade_gen, gen, to, dur));
+        let fade = self.quick_fade();
+        std::thread::spawn(move || brightness::transition(backend, current, fade_gen, gen, to, dur, fade));
     }
 
     fn audio_level(&self, phase: SleepPhase) -> AudioLevel {
@@ -253,8 +260,8 @@ impl Engine {
         self.brightness = brightness::detect();
         self.state.brightness_backend = brightness::name(self.brightness);
         self.fade_gen.fetch_add(1, Ordering::SeqCst); // cancel any in-flight fade
-        brightness::set_now(self.brightness, level.brightness, level.fan);
-        *self.bright_current.lock().unwrap() = Some((level.brightness, level.fan));
+        let set = brightness::set_now(self.brightness, &self.quick_limits(), level.brightness, level.fan);
+        *self.bright_current.lock().unwrap() = Some(set);
     }
 
     fn apply_config(&mut self, config: Config) {
@@ -364,6 +371,7 @@ impl Engine {
         s.osc_target = osc::resolve_target(&self.config.osc, self.osc_target).map(|a| a.to_string());
         s.audio_target = self.audio_target.lock().unwrap().clone();
         s.performance = self.perf.status();
+        s.quick = self.quick_state();
         s
     }
 
@@ -467,8 +475,12 @@ fn get_config(engine: tauri::State<Shared>) -> Config {
 }
 
 #[tauri::command]
-fn set_config(engine: tauri::State<Shared>, config: Config) {
-    engine.lock().unwrap().apply_config(config);
+fn set_config(engine: tauri::State<Shared>, mut config: Config) {
+    let mut g = engine.lock().unwrap();
+    // The live color temperature is the engine's (the UI's copy may be stale).
+    config.headset.color_temperature = g.config.headset.color_temperature;
+    g.apply_config(config);
+    g.quick_enforce_limits();
 }
 
 #[tauri::command]
@@ -495,6 +507,7 @@ fn apply_brightness(engine: tauri::State<Shared>, which: String) {
     let mut g = engine.lock().unwrap();
     let level = g.brightness_level(phase_from_str(&which));
     g.preview_brightness(level);
+    g.preview_color_temperature(phase_from_str(&which));
 }
 
 /// Apply a phase's performance values now (preview), regardless of the feature
@@ -742,6 +755,8 @@ pub fn run() {
     osc::spawn_discovery(engine.clone());
     // Time-based sleep schedule.
     schedule::spawn(engine.clone());
+    // Color temperature: (re)apply on Monado (re)connect / headset plug-in.
+    quick::spawn_monitor(engine.clone());
 
     // VRChat account: validate any restored session in the background.
     let vrc: SharedApi = Arc::new(Mutex::new(Api::new()));
@@ -811,6 +826,11 @@ pub fn run() {
                     g.stop_alarm();
                     Response::Ok
                 }
+                // Only brightness / fan / color temperature, within their ranges.
+                Request::SetQuick { values } => match g.quick_set(values) {
+                    Ok(()) => Response::Ok,
+                    Err(message) => Response::Error { message },
+                },
             }
         }, authorize) {
             log::error!("IPC server failed to start: {err:#} (the VR overlay won't be able to connect)");
@@ -842,6 +862,7 @@ pub fn run() {
             beyond_status,
             beyond_rule_text,
             install_beyond_rule,
+            quick::quick_set,
             vrchat_login,
             vrchat_verify_2fa,
             vrchat_logout,

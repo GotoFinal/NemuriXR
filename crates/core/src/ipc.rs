@@ -59,6 +59,34 @@ pub enum Request {
     SetSleepingPosition { position: SleepPosition },
     /// Stop the currently-ringing wake-up alarm.
     StopAlarm,
+    /// Set brightness / fan / color temperature from the quick controls. The
+    /// server rejects values outside the ranges in `State::quick`.
+    SetQuick { values: QuickSet },
+}
+
+/// A quick-controls change: each `None` channel is left as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickSet {
+    /// Panel brightness %.
+    pub brightness: Option<u8>,
+    /// Fan speed % (Bigscreen Beyond only).
+    pub fan: Option<u8>,
+    /// Display color temperature, Kelvin.
+    pub color_temperature: Option<u32>,
+}
+
+impl QuickSet {
+    /// Fold a newer change into this one (newer channels win).
+    pub fn merge(&mut self, newer: QuickSet) {
+        self.brightness = newer.brightness.or(self.brightness);
+        self.fan = newer.fan.or(self.fan);
+        self.color_temperature = newer.color_temperature.or(self.color_temperature);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.brightness.is_none() && self.fan.is_none() && self.color_temperature.is_none()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -362,6 +390,16 @@ impl Client {
     pub fn stop_alarm(&mut self) -> Result<()> {
         self.expect_ok(&Request::StopAlarm)
     }
+
+    /// Send a quick-controls change. The outer error is a broken connection;
+    /// the inner one the server refusing the values (the link stays usable).
+    pub fn set_quick(&mut self, values: QuickSet) -> Result<std::result::Result<(), String>> {
+        match self.request(&Request::SetQuick { values })? {
+            Response::Ok => Ok(Ok(())),
+            Response::Error { message } => Ok(Err(message)),
+            _ => bail!("unexpected response"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -390,6 +428,21 @@ mod tests {
         drop(slots);
         assert_eq!(live.load(Ordering::SeqCst), 0);
         assert!(ConnSlot::take(&live).is_some());
+    }
+
+    #[test]
+    fn quick_set_wire_format_and_merge() {
+        let req: Request = serde_json::from_str(r#"{"op":"set_quick","values":{"fan":55}}"#).unwrap();
+        let Request::SetQuick { values } = req else { panic!("wrong variant") };
+        assert_eq!(values, QuickSet { fan: Some(55), ..Default::default() });
+        // Out-of-type values don't even parse.
+        assert!(serde_json::from_str::<Request>(r#"{"op":"set_quick","values":{"brightness":300}}"#).is_err());
+        assert!(serde_json::from_str::<Request>(r#"{"op":"set_quick","values":{"fan":-1}}"#).is_err());
+
+        let mut a = QuickSet { brightness: Some(50), fan: Some(60), color_temperature: None };
+        a.merge(QuickSet { brightness: Some(70), fan: None, color_temperature: Some(3000) });
+        assert_eq!(a, QuickSet { brightness: Some(70), fan: Some(60), color_temperature: Some(3000) });
+        assert!(QuickSet::default().is_empty() && !a.is_empty());
     }
 
     #[test]

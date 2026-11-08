@@ -33,6 +33,9 @@ pub struct Config {
     /// Per-phase GPU power settings (render scale, frame-rate cap, refresh
     /// rate) applied through `vrctl`. Off by default.
     pub performance: PerformanceConfig,
+    /// Display color temperature and Bigscreen Beyond safety limits (global:
+    /// not part of night profiles).
+    pub headset: HeadsetConfig,
     /// Night profiles: named bundles of the social settings (who can join you,
     /// how your status follows the room, join sounds) to pick from at bedtime.
     pub profiles: Vec<NightProfile>,
@@ -150,12 +153,84 @@ pub struct BrightnessConfig {
 #[derive(Clone, PartialEq, Copy, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrightnessLevel {
-    /// 0–100 % panel brightness.
+    /// Panel brightness %. On the Bigscreen Beyond this is OyasumiVR's Beyond
+    /// scale (10 % darkest, 100 % = official full, up to the safety limit in
+    /// `HeadsetConfig::beyond`); with libmonado 0–100 %.
     pub brightness: u8,
     /// 0–100 % fan speed (Bigscreen Beyond only; ignored otherwise).
     pub fan: u8,
     /// Seconds to fade into this level (0 = instant).
     pub transition_seconds: u32,
+}
+
+// ---- Headset: color temperature + Bigscreen Beyond safety ------------------
+
+/// Display color temperature (applied by the NemuriXR Monado build's
+/// compositor as an RGB gain) and the Bigscreen Beyond's safety limits, which
+/// follow OyasumiVR's. Global settings: night profiles neither carry nor
+/// change them.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeadsetConfig {
+    /// The current color temperature in Kelvin (1000–10000; 6600 = neutral).
+    /// Set by the quick controls and by sleep-phase fades, and re-applied
+    /// whenever Monado (re)connects. Owned by the engine: a config saved from
+    /// the desktop UI or sent by the overlay never overwrites it.
+    pub color_temperature: u32,
+    /// Per-phase color temperature for the brightness automation (`None` =
+    /// leave it alone). Fades along with that phase's brightness.
+    pub cct_on_wake: Option<u32>,
+    pub cct_on_prepare: Option<u32>,
+    pub cct_on_sleep: Option<u32>,
+    pub beyond: BeyondSafetyConfig,
+}
+
+impl HeadsetConfig {
+    /// The color temperature target of `phase`, if it has one.
+    pub fn cct_for(&self, phase: crate::SleepPhase) -> Option<u32> {
+        match phase {
+            crate::SleepPhase::Awake => self.cct_on_wake,
+            crate::SleepPhase::Prepare => self.cct_on_prepare,
+            crate::SleepPhase::Sleep => self.cct_on_sleep,
+        }
+    }
+}
+
+impl Default for HeadsetConfig {
+    fn default() -> Self {
+        Self {
+            color_temperature: crate::color_temperature::NEUTRAL_KELVIN,
+            cct_on_wake: None,
+            cct_on_prepare: None,
+            cct_on_sleep: None,
+            beyond: BeyondSafetyConfig::default(),
+        }
+    }
+}
+
+/// Bigscreen Beyond limits, as OyasumiVR enforces them. Brightness is in
+/// OyasumiVR's Beyond percent: 10 % = darkest, 100 % = the official driver's
+/// full brightness, above 100 % = overdrive, above 150 % = beyond what the
+/// manufacturer supports.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BeyondSafetyConfig {
+    /// Keep the fan at 40 % or more ("Limit to safe fan speeds").
+    pub limit_fan_speed: bool,
+    /// Keep brightness at 150 % or less ("Limit to safe brightness levels").
+    pub limit_brightness: bool,
+    /// The highest brightness NemuriXR sets: 100–150 %, or up to 237 % with
+    /// `limit_brightness` off.
+    pub max_brightness: u8,
+    /// Hold the fan at 100 % while brightness is above 100 % ("Overdrive fan
+    /// safety").
+    pub overdrive_fan_safety: bool,
+}
+
+impl Default for BeyondSafetyConfig {
+    fn default() -> Self {
+        Self { limit_fan_speed: true, limit_brightness: true, max_brightness: 150, overdrive_fan_safety: true }
+    }
 }
 
 // ---- Performance (GPU power while asleep) ---------------------------------
@@ -896,7 +971,7 @@ impl Default for BrightnessConfig {
             enabled: false,
             on_wake: BrightnessLevel { brightness: 100, fan: 100, transition_seconds: 2 },
             on_prepare: BrightnessLevel { brightness: 40, fan: 50, transition_seconds: 10 },
-            on_sleep: BrightnessLevel { brightness: 10, fan: 30, transition_seconds: 30 },
+            on_sleep: BrightnessLevel { brightness: 10, fan: 40, transition_seconds: 30 },
         }
     }
 }
@@ -991,6 +1066,7 @@ impl Default for Config {
             commands: CommandsConfig::default(),
             safety_net: SafetyNetConfig::default(),
             performance: PerformanceConfig::default(),
+            headset: HeadsetConfig::default(),
             profiles: Vec::new(),
         }
     }
@@ -1226,6 +1302,37 @@ mod tests {
         assert!(!r.includes("usr_a") && r.includes("usr_b"));
         r.enabled = false;
         assert!(!r.active_in(SleepPhase::Sleep));
+    }
+
+    #[test]
+    fn headset_settings_default_safe_and_stay_out_of_overlay_and_profiles() {
+        // An old config without the section loads the safe defaults.
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.headset.color_temperature, crate::color_temperature::NEUTRAL_KELVIN);
+        assert!(cfg.headset.beyond.limit_fan_speed && cfg.headset.beyond.limit_brightness && cfg.headset.beyond.overdrive_fan_safety);
+        assert_eq!(cfg.headset.beyond.max_brightness, 150);
+        assert!(cfg.brightness.on_sleep.fan >= 40, "default sleep fan below the Beyond's safe minimum");
+
+        // The overlay can't loosen the limits or set a color temperature through SetConfig.
+        let mut live = Config::default();
+        let mut evil = Config::default();
+        evil.headset.color_temperature = 1000;
+        evil.headset.cct_on_sleep = Some(1000);
+        evil.headset.beyond.limit_fan_speed = false;
+        evil.headset.beyond.max_brightness = 237;
+        live.merge_overlay_changes(&evil);
+        assert!(live.headset == HeadsetConfig::default());
+
+        // Applying a profile leaves them alone.
+        let mut cfg = Config::default();
+        cfg.profiles.push(NightProfile::from_config(&cfg, "p", ProfileIcon::Moon));
+        cfg.headset.cct_on_sleep = Some(2700);
+        cfg.headset.color_temperature = 3000;
+        cfg.apply_profile(0);
+        assert_eq!((cfg.headset.cct_on_sleep, cfg.headset.color_temperature), (Some(2700), 3000));
+        assert_eq!(cfg.active_profile(), Some(0));
+        assert_eq!(cfg.headset.cct_for(crate::SleepPhase::Sleep), Some(2700));
+        assert_eq!(cfg.headset.cct_for(crate::SleepPhase::Awake), None);
     }
 
     #[test]

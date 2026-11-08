@@ -10,7 +10,7 @@ export interface SleepPose {
 }
 
 export interface BrightnessLevel {
-  brightness: number; // 0-100
+  brightness: number; // % — Beyond: 10 (darkest)–150 (see HeadsetConfig.beyond); libmonado: 0–100
   fan: number; // 0-100 (Beyond only)
   transition_seconds: number; // fade time into this level
 }
@@ -199,6 +199,23 @@ export interface NightProfile {
   icon: ProfileIcon;
   settings: NightSettings;
 }
+/** Bigscreen Beyond limits (OyasumiVR's). */
+export interface BeyondSafetyConfig {
+  limit_fan_speed: boolean; // fan ≥ 40 %
+  limit_brightness: boolean; // brightness ≤ 150 %
+  max_brightness: number; // 100–150 (–237 with limit_brightness off)
+  overdrive_fan_safety: boolean; // fan held at 100 % above 100 % brightness
+}
+/** Global (not in night profiles). */
+export interface HeadsetConfig {
+  /** Live color temperature (K) — owned by the engine; set it with `quickSet`. */
+  color_temperature: number;
+  /** Per-phase targets for the brightness automation; null = leave it. */
+  cct_on_wake: number | null;
+  cct_on_prepare: number | null;
+  cct_on_sleep: number | null;
+  beyond: BeyondSafetyConfig;
+}
 export interface Config {
   block_game_input: boolean;
   auto_launch_overlay: boolean;
@@ -213,6 +230,7 @@ export interface Config {
   commands: CommandsConfig;
   safety_net: SafetyNetConfig;
   performance: PerformanceConfig;
+  headset: HeadsetConfig;
   profiles: NightProfile[];
 }
 
@@ -286,6 +304,29 @@ export interface State {
   overlay_running: boolean;
   performance: PerformanceState;
   vrchat_reply_warnings: ReplyWarning[];
+  quick: QuickState;
+}
+
+export type ColorTempStatus = "ready" | "waiting" | "unsupported" | "no_monado";
+/** Quick controls: live values + the ranges the engine accepts. */
+export interface QuickState {
+  brightness: number;
+  fan: number; // requested (runs at 100 while fan_forced)
+  levels_known: boolean; // false = not set since launch (values are the phase's level)
+  color_temperature: number;
+  color_temperature_status: ColorTempStatus;
+  brightness_available: boolean;
+  brightness_min: number;
+  brightness_max: number;
+  fan_available: boolean;
+  fan_min: number;
+  fan_forced: boolean;
+}
+/** A quick-controls change; omitted/null channels are left alone. */
+export interface QuickSet {
+  brightness?: number | null;
+  fan?: number | null;
+  color_temperature?: number | null;
 }
 
 export interface PerformanceState {

@@ -33,7 +33,7 @@ pub fn is_overlay_pid(child: &OverlayChild, pid: i32) -> bool {
 }
 
 /// Monado's compositor IPC socket exists iff a Monado VR session is running.
-fn monado_present() -> bool {
+pub(crate) fn monado_present() -> bool {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         if Path::new(&format!("{dir}/monado_comp_ipc")).exists() {
             return true;

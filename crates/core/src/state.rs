@@ -88,6 +88,9 @@ pub struct State {
     /// (one per reply type; cleared by its next reply with the message, a
     /// check that finds a slot for it, or signing out).
     pub vrchat_reply_warnings: Vec<ReplyWarning>,
+    /// The quick controls (brightness, fan, color temperature): current
+    /// values and the ranges they may be set within.
+    pub quick: QuickState,
 }
 
 /// Why an automatic reply went out without its message (see
@@ -101,6 +104,66 @@ pub struct ReplyWarning {
     pub at: u64,
     /// When a slot of that type can next be edited (Unix seconds), if known.
     pub slot_free_at: Option<u64>,
+}
+
+/// Whether the display color temperature can be set.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorTempStatus {
+    /// Connected to a Monado that has the color gain API.
+    Ready,
+    /// libmonado has the API but Monado isn't running; the value is applied
+    /// as soon as it starts.
+    Waiting,
+    /// libmonado lacks `mnd_root_set_display_color_gain` (a stock Monado):
+    /// needs the NemuriXR Monado build.
+    Unsupported,
+    /// No libmonado found (no active Monado runtime).
+    #[default]
+    NoMonado,
+}
+
+/// Live values + valid ranges for the quick controls (desktop Home card and
+/// the overlay's Headset page). The engine validates every set against these.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickState {
+    /// Panel brightness % (the scale of `config::BrightnessLevel`).
+    pub brightness: u8,
+    /// Requested fan speed % (the fan runs at 100 % while `fan_forced`).
+    pub fan: u8,
+    /// False until NemuriXR has set brightness/fan since launch: the values
+    /// above are then the current phase's configured level.
+    pub levels_known: bool,
+    pub color_temperature: u32,
+    pub color_temperature_status: ColorTempStatus,
+    /// A brightness backend is available (Beyond or libmonado).
+    pub brightness_available: bool,
+    pub brightness_min: u8,
+    pub brightness_max: u8,
+    /// Fan control is available (Bigscreen Beyond only).
+    pub fan_available: bool,
+    pub fan_min: u8,
+    /// Overdrive fan safety is holding the fan at 100 % (brightness > 100 %).
+    pub fan_forced: bool,
+}
+
+impl Default for QuickState {
+    fn default() -> Self {
+        Self {
+            brightness: 100,
+            fan: 100,
+            levels_known: false,
+            color_temperature: crate::color_temperature::NEUTRAL_KELVIN,
+            color_temperature_status: ColorTempStatus::default(),
+            brightness_available: false,
+            brightness_min: 0,
+            brightness_max: 100,
+            fan_available: false,
+            fan_min: 0,
+            fan_forced: false,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

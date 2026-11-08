@@ -2,6 +2,7 @@
   import { app, save, setSleepPhase } from "$lib/state.svelte";
   import GlassCard from "$lib/components/GlassCard.svelte";
   import ProfileIcon from "$lib/components/ProfileIcon.svelte";
+  import QuickControls from "$lib/components/QuickControls.svelte";
   import { activeProfile, applyProfile } from "$lib/profiles";
 
   const phase = $derived(app.state?.sleep_phase ?? "awake");
@@ -63,6 +64,8 @@
       <div class="sub">{app.state?.overlay_running ? "Overlay running" : "Overlay not running"}</div>
     </GlassCard>
   </div>
+
+  <QuickControls />
 </div>
 
 <style>

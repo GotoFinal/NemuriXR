@@ -9,6 +9,8 @@
     disabled?: boolean;
     /** Let the user click the value to type an exact number (can exceed `max`). */
     editable?: boolean;
+    /** CSS background for the track (e.g. a gradient). */
+    track?: string;
     onchange?: () => void;
   }
   let {
@@ -20,6 +22,7 @@
     label = "",
     disabled = false,
     editable = false,
+    track,
     onchange,
   }: Props = $props();
 
@@ -57,7 +60,7 @@
       <span class="val">{value}{suffix}</span>
     {/if}
   </div>
-  <input type="range" {min} {max} {step} {disabled} bind:value oninput={() => onchange?.()} />
+  <input type="range" {min} {max} {step} {disabled} style:background={track} bind:value oninput={() => onchange?.()} />
 </div>
 
 <style>
