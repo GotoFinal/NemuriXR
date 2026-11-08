@@ -150,6 +150,7 @@ export interface Config {
   auto_launch_overlay: boolean;
   close_to_tray: boolean;
   start_minimized: boolean; // only honoured while close_to_tray is on
+  check_for_updates: boolean; // opt-in: ask GitHub for a newer release at launch
   sleep: SleepConfig;
   brightness: BrightnessConfig;
   audio: AudioConfig;

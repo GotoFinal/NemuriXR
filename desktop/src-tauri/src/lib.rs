@@ -536,12 +536,19 @@ async fn vrchat_verify_2fa(vrc: tauri::State<'_, SharedApi>, method: String, cod
 }
 
 #[tauri::command]
-async fn vrchat_logout(vrc: tauri::State<'_, SharedApi>) -> Result<LoginStatus, String> {
+async fn vrchat_logout(engine: tauri::State<'_, Shared>, vrc: tauri::State<'_, SharedApi>) -> Result<LoginStatus, String> {
     let api = vrc.inner().clone();
+    let engine = engine.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut a = api.lock().unwrap();
-        a.logout();
-        a.login_status()
+        let status = {
+            let mut a = api.lock().unwrap();
+            a.logout();
+            a.login_status()
+        };
+        // Drop the cached friends list right away (the refresher would only
+        // notice within a minute).
+        engine.lock().unwrap().set_friends(None);
+        status
     })
     .await
     .map_err(|e| e.to_string())

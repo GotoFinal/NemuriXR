@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { vrchatLogin, vrchatVerify2fa, vrchatLogout } from "$lib/api";
-  import { app, loadVrchatLogin } from "$lib/state.svelte";
+  import { app, loadVrchatLogin, clearVrchatCache } from "$lib/state.svelte";
   import GlassCard from "./GlassCard.svelte";
 
   let username = $state("");
@@ -66,6 +66,7 @@
     busy = true;
     try {
       app.vrchatLogin = await vrchatLogout();
+      clearVrchatCache();
       methods = null;
       username = "";
       code = "";

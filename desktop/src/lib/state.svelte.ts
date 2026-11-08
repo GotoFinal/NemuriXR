@@ -51,6 +51,19 @@ export function goTo(tab: string, section?: string) {
 function persistNames() {
   ls?.setItem(NAMES_KEY, JSON.stringify(app.friendNames));
 }
+/** Forget everything cached about the signed-in VRChat account (on sign-out):
+ * the friends list and the persisted id → name map. */
+export function clearVrchatCache() {
+  app.vrchatFriends = [];
+  app.friendNames = {};
+  friendsLoaded = false;
+  try {
+    ls?.removeItem(NAMES_KEY);
+  } catch {
+    /* storage unavailable — nothing persisted to clear */
+  }
+}
+
 /** Remember a friend's display name (persisted) for the whitelist chips. */
 export function cacheFriendName(id: string, name: string) {
   app.friendNames[id] = name;
@@ -169,15 +182,16 @@ async function tick() {
 
 export function startPolling() {
   stopPolling();
-  load();
   tick();
   timer = setInterval(tick, 1000);
   // Beyond status changes rarely (plug/unplug) — poll it slowly.
   checkBeyond();
   beyondTimer = setInterval(checkBeyond, 5000);
-  // One-shot on launch.
+  // One-shot on launch. The GitHub update check is opt-in (Settings → General).
   loadVersion();
-  checkForUpdate();
+  load().then(() => {
+    if (app.config?.check_for_updates) checkForUpdate();
+  });
 }
 
 export function stopPolling() {

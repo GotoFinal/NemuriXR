@@ -20,6 +20,9 @@ pub struct Config {
     pub close_to_tray: bool,
     /// Start hidden in the tray. Only honoured while `close_to_tray` is on.
     pub start_minimized: bool,
+    /// Ask GitHub for a newer release when the app starts. Opt-in (off by
+    /// default): the check is a network request to a third party.
+    pub check_for_updates: bool,
     pub sleep: SleepConfig,
     pub brightness: BrightnessConfig,
     pub audio: AudioConfig,
@@ -623,6 +626,7 @@ impl Default for Config {
             auto_launch_overlay: true,
             close_to_tray: true,
             start_minimized: false,
+            check_for_updates: false,
             sleep: SleepConfig::default(),
             brightness: BrightnessConfig::default(),
             audio: AudioConfig::default(),

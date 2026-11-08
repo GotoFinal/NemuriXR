@@ -57,6 +57,10 @@
     checking = false;
     if (!app.update) checkedMsg = "You're on the latest version.";
   }
+  function toggleUpdateCheck() {
+    save();
+    if (app.config?.check_for_updates) checkForUpdate();
+  }
   function viewRelease() {
     if (app.update?.url) openUrl(app.update.url);
   }
@@ -179,6 +183,13 @@
             {checking ? "Checking…" : "Check for updates"}
           </button>
         {/if}
+      </div>
+      <div class="row">
+        <div class="txt">
+          <span class="t">Check for updates at launch</span>
+          <span class="d">Ask GitHub (api.github.com) for a newer release each time NemuriXR starts. Off by default; the button above always works.</span>
+        </div>
+        <Toggle bind:checked={app.config.check_for_updates} label="Check for updates at launch" onchange={toggleUpdateCheck} />
       </div>
     </div>
   </GlassCard>
