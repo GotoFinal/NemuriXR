@@ -4,9 +4,11 @@
 //! - [`config`] — the persisted settings model (single source of truth).
 //! - [`state`] — a live runtime snapshot the overlay publishes.
 //! - [`ipc`] — Unix-socket protocol (server `serve` + `Client`).
+//! - [`perf`] — planning the per-phase `vrctl` performance changes.
 
 pub mod config;
 pub mod ipc;
+pub mod perf;
 pub mod state;
 
 pub use config::Config;

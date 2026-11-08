@@ -9,7 +9,8 @@
 //  - the status bar (bottom): engine link, VRChat world, phase, clock, close.
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind};
 use egui_phosphor::regular as icons;
-use nemurixr_core::config::{Config, ProfileIcon, Sensitivity};
+use nemurixr_core::config::{Config, PerformanceLevel, ProfileIcon, Sensitivity};
+use nemurixr_core::perf::PerfApplied;
 use nemurixr_core::{SleepPhase, State};
 
 use super::widgets::{self as w, Tone};
@@ -310,11 +311,39 @@ fn offline_card(ui: &mut egui::Ui) {
         });
 }
 
+/// "50% res · ½ fps · 75 Hz" — only the parts that are set.
+fn perf_summary(scale: Option<u32>, fps: Option<u32>, hz: Option<u32>) -> String {
+    let fps = fps.map(|n| match n {
+        1 => "full fps".to_string(),
+        2 => "½ fps".to_string(),
+        3 => "⅓ fps".to_string(),
+        n => format!("fps ÷{n}"),
+    });
+    [scale.map(|p| format!("{p}% res")), fps, hz.map(|h| format!("{h} Hz"))].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+}
+
+/// The Performance tile (read-only): what's applied now, and what sleep sets
+/// (or the last vrctl problem).
+fn perf_tile_text(applied: &PerfApplied, error: Option<&str>, asleep: &PerformanceLevel) -> (String, String) {
+    let now = perf_summary(applied.render_scale_percent, applied.fps_divisor, applied.refresh_hz);
+    let value = if now.is_empty() { "Unchanged".to_string() } else { format!("Now {now}") };
+    let detail = match error {
+        Some(e) => e.to_string(),
+        None => {
+            let target = perf_summary(asleep.render_scale_percent, asleep.fps_divisor, asleep.refresh_hz);
+            if target.is_empty() { "No changes while asleep".to_string() } else { format!("Asleep: {target}") }
+        }
+    };
+    (value, detail)
+}
+
 fn status_grid(ui: &mut egui::Ui, state: &State, cfg: &Config) {
     let gap = 10.0;
-    // Two rows sharing whatever height the page has left (the Tonight row above
-    // may or may not be there).
-    let tile_h = ((ui.available_height() - gap) / 2.0).clamp(62.0, 80.0);
+    // Two rows (three with Performance on) sharing whatever height the page has
+    // left (the Tonight row above may or may not be there).
+    let show_perf = cfg.performance.enabled || state.performance.error.is_some();
+    let rows = if show_perf { 3.0 } else { 2.0 };
+    let tile_h = ((ui.available_height() - gap * (rows - 1.0)) / rows).clamp(62.0, 80.0);
     let size = egui::vec2((ui.available_width() - gap) / 2.0, tile_h);
 
     let (world, players, world_accent) = match &state.vrchat_world {
@@ -365,6 +394,13 @@ fn status_grid(ui: &mut egui::Ui, state: &State, cfg: &Config) {
         w::status_tile(ui, size, icons::PERSON_SIMPLE_TAI_CHI, "Sleep detection", &det_value, &det_detail, s.detection_enabled.then_some(theme::PRIMARY));
         w::status_tile(ui, size, icons::SUN_DIM, "Headset", &hmd_value, &hmd_detail, hmd_accent);
     });
+    if show_perf {
+        let perf = &state.performance;
+        let (value, detail) = perf_tile_text(&perf.applied, perf.error.as_deref(), &cfg.performance.on_sleep);
+        let accent = if perf.error.is_some() { Some(theme::WARN) } else { Some(theme::PRIMARY) };
+        let wide = egui::vec2(ui.available_width(), tile_h);
+        w::status_tile(ui, wide, icons::GAUGE, "Performance", &value, &detail, accent);
+    }
 }
 
 /// A one-line strip shown atop the editing pages while the engine is away.
@@ -637,4 +673,21 @@ pub fn build_bottom(ctx: &egui::Context, st: &mut UiState, snap: &Snapshot) {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perf_tile_reads_naturally() {
+        let none = PerfApplied::default();
+        let asleep = PerformanceLevel { render_scale_percent: Some(50), fps_divisor: Some(2), refresh_hz: Some(75) };
+        assert_eq!(perf_tile_text(&none, None, &asleep), ("Unchanged".into(), "Asleep: 50% res · ½ fps · 75 Hz".into()));
+        let now = PerfApplied { render_scale_percent: Some(50), fps_divisor: None, refresh_hz: None, ..Default::default() };
+        let (v, d) = perf_tile_text(&now, Some("vrctl not found"), &PerformanceLevel::default());
+        assert_eq!(v, "Now 50% res");
+        assert_eq!(d, "vrctl not found");
+        assert_eq!(perf_tile_text(&none, None, &PerformanceLevel::default()).1, "No changes while asleep");
+    }
 }

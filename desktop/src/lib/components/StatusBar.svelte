@@ -8,6 +8,8 @@
   const phaseLabel = $derived(phase === "sleep" ? "Sleeping" : phase === "prepare" ? "Winding down" : "Awake");
   const overlay = $derived(app.state?.overlay_running ?? false);
   const login = $derived(app.vrchatLogin);
+  // A vrctl problem from the Performance automation (missing binary, failed call).
+  const perfError = $derived(app.state?.performance?.error ?? null);
 </script>
 
 <footer class="bar glass-strong">
@@ -26,6 +28,13 @@
   </button>
 
   <div class="spacer"></div>
+
+  {#if perfError}
+    <button class="item state-layer perf-err" title={perfError} onclick={() => goTo("performance")}>
+      <span class="dot warn"></span>
+      Performance: vrctl problem
+    </button>
+  {/if}
 
   <button class="item state-layer" title="VR overlay · Settings → General" onclick={() => goTo("settings", "general")}>
     <span class="dot" class:on={overlay} class:warn={!overlay}></span>
@@ -71,6 +80,9 @@
     height: 8px;
   }
   .phase {
+    color: hsl(var(--warn));
+  }
+  .perf-err {
     color: hsl(var(--warn));
   }
   .phase.prepare {

@@ -30,6 +30,9 @@ pub struct Config {
     pub osc: OscConfig,
     pub commands: CommandsConfig,
     pub safety_net: SafetyNetConfig,
+    /// Per-phase GPU power settings (render scale, frame-rate cap, refresh
+    /// rate) applied through `vrctl`. Off by default.
+    pub performance: PerformanceConfig,
     /// Night profiles: named bundles of the social settings (who can join you,
     /// how your status follows the room, join sounds) to pick from at bedtime.
     pub profiles: Vec<NightProfile>,
@@ -153,6 +156,35 @@ pub struct BrightnessLevel {
     pub fan: u8,
     /// Seconds to fade into this level (0 = instant).
     pub transition_seconds: u32,
+}
+
+// ---- Performance (GPU power while asleep) ---------------------------------
+
+/// Lower the render resolution and frame rate (and optionally the refresh
+/// rate) while asleep to cut GPU power. Applied via the `vrctl` helper CLI on
+/// phase transitions; see `crate::perf` for the ranges and ordering.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PerformanceConfig {
+    pub enabled: bool,
+    /// Absolute path to `vrctl` ("" = look it up on `$PATH`, then
+    /// `~/.local/bin/vrctl`). Desktop-only; not part of a night profile.
+    pub vrctl_path: String,
+    pub on_wake: PerformanceLevel,
+    pub on_prepare: PerformanceLevel,
+    pub on_sleep: PerformanceLevel,
+}
+
+/// One phase's performance targets. Each `None` = don't change it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PerformanceLevel {
+    /// Render resolution scale, 10–500 % (`perf::RENDER_SCALE_PERCENT`).
+    pub render_scale_percent: Option<u32>,
+    /// Frame-rate divisor: 1 = full, 2 = half, 3 = a third.
+    pub fps_divisor: Option<u32>,
+    /// Display refresh rate in Hz (e.g. 75 or 90).
+    pub refresh_hz: Option<u32>,
 }
 
 // ---- Commands (run a script/app per phase) --------------------------------
@@ -348,7 +380,8 @@ pub enum ProfileIcon {
 /// change from night to night. Left out on purpose (kept from the live config
 /// when a profile is applied, and ignored when matching): the calibrated sleep
 /// poses + tolerance (physical calibration, not a mood), the VRChat log dir and
-/// the OSC connection (host/port/OSCQuery), and the app-level switches.
+/// the OSC connection (host/port/OSCQuery), the `vrctl` path, and the
+/// app-level switches.
 #[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct NightSettings {
@@ -359,6 +392,9 @@ pub struct NightSettings {
     pub osc: OscConfig,
     pub commands: CommandsConfig,
     pub safety_net: SafetyNetConfig,
+    /// `None` in profiles saved before Performance existed: such a profile
+    /// doesn't own these settings and leaves the live ones alone.
+    pub performance: Option<PerformanceConfig>,
 }
 
 impl NightSettings {
@@ -372,6 +408,7 @@ impl NightSettings {
             osc: cfg.osc.clone(),
             commands: cfg.commands.clone(),
             safety_net: cfg.safety_net.clone(),
+            performance: Some(cfg.performance.clone()),
         }
     }
 
@@ -385,6 +422,8 @@ impl NightSettings {
         self.osc.host = cfg.osc.host.clone();
         self.osc.port = cfg.osc.port;
         self.osc.use_oscquery = cfg.osc.use_oscquery;
+        let perf = self.performance.get_or_insert_with(|| cfg.performance.clone());
+        perf.vrctl_path = cfg.performance.vrctl_path.clone();
     }
 }
 
@@ -431,6 +470,9 @@ impl Config {
         self.osc = s.osc;
         self.commands = s.commands;
         self.safety_net = s.safety_net;
+        if let Some(perf) = s.performance {
+            self.performance = perf;
+        }
     }
 
     /// The profile the live settings currently equal (the first, if several).
@@ -634,6 +676,7 @@ impl Default for Config {
             osc: OscConfig::default(),
             commands: CommandsConfig::default(),
             safety_net: SafetyNetConfig::default(),
+            performance: PerformanceConfig::default(),
             profiles: Vec::new(),
         }
     }
@@ -759,6 +802,35 @@ mod tests {
         assert!(live.auto_launch_overlay);
         assert!(live.brightness.enabled && live.vrchat.auto_accept.enabled && live.sleep.detection_enabled);
         assert_eq!(live.sleep.detection_poses.len(), 1, "non-finite pose dropped");
+    }
+
+    #[test]
+    fn profiles_carry_performance_and_old_ones_leave_it_alone() {
+        let mut cfg = Config::default();
+        cfg.performance.enabled = true;
+        cfg.performance.vrctl_path = "/opt/vrctl".into();
+        cfg.performance.on_sleep.render_scale_percent = Some(50);
+        cfg.profiles.push(NightProfile::from_config(&cfg, "Eco", ProfileIcon::Moon));
+        // A profile saved before Performance existed (no `performance` key).
+        let mut old = NightProfile::from_config(&cfg, "Old", ProfileIcon::House);
+        old.settings.performance = None;
+        let old: NightProfile = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert!(old.settings.performance.is_none());
+        cfg.profiles.push(old);
+
+        cfg.performance.on_sleep.render_scale_percent = Some(80);
+        cfg.performance.vrctl_path = "/usr/bin/vrctl".into();
+        assert_eq!(cfg.active_profile(), Some(1), "the old profile doesn't care about performance");
+        cfg.apply_profile(0);
+        assert_eq!(cfg.performance.on_sleep.render_scale_percent, Some(50));
+        assert_eq!(cfg.performance.vrctl_path, "/usr/bin/vrctl", "the vrctl path is global");
+        cfg.performance.on_sleep.fps_divisor = Some(2);
+        cfg.apply_profile(1);
+        assert_eq!(cfg.performance.on_sleep.fps_divisor, Some(2), "old profile keeps live performance");
+
+        // Existing config files load with the feature off.
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert!(!c.performance.enabled && c.performance.on_sleep == PerformanceLevel::default());
     }
 
     #[test]

@@ -51,6 +51,19 @@ export interface WakeConfig {
   alarm_enabled: boolean;
   alarm_sound: string;
 }
+/** One phase's GPU power targets; each `null` = don't change it. */
+export interface PerformanceLevel {
+  render_scale_percent: number | null; // 10–500 %
+  fps_divisor: number | null; // 1 = full, 2 = half, 3 = a third
+  refresh_hz: number | null; // e.g. 75 or 90
+}
+export interface PerformanceConfig {
+  enabled: boolean;
+  vrctl_path: string; // "" = $PATH, then ~/.local/bin/vrctl
+  on_wake: PerformanceLevel;
+  on_prepare: PerformanceLevel;
+  on_sleep: PerformanceLevel;
+}
 export interface CommandsConfig {
   enabled: boolean;
   on_wake: string;
@@ -138,6 +151,8 @@ export interface NightSettings {
   osc: OscConfig;
   commands: CommandsConfig;
   safety_net: SafetyNetConfig;
+  /** Missing/null in profiles saved before Performance existed (they leave it alone). */
+  performance?: PerformanceConfig | null;
 }
 /** A night profile: a named snapshot of the settings that change night to night. */
 export interface NightProfile {
@@ -158,6 +173,7 @@ export interface Config {
   osc: OscConfig;
   commands: CommandsConfig;
   safety_net: SafetyNetConfig;
+  performance: PerformanceConfig;
   profiles: NightProfile[];
 }
 
@@ -193,4 +209,12 @@ export interface State {
   audio_target: string | null;
   alarm_active: boolean;
   overlay_running: boolean;
+  performance: PerformanceState;
+}
+
+export interface PerformanceState {
+  /** What NemuriXR last set through vrctl (null = not changed by us). */
+  applied: PerformanceLevel;
+  /** The last vrctl problem, if any. */
+  error: string | null;
 }

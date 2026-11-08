@@ -11,6 +11,7 @@
   import StatusView from "$lib/views/StatusView.svelte";
   import BrightnessView from "$lib/views/BrightnessView.svelte";
   import AudioView from "$lib/views/AudioView.svelte";
+  import PerformanceView from "$lib/views/PerformanceView.svelte";
   import OscView from "$lib/views/OscView.svelte";
   import JoinNotifications from "$lib/views/vrchat/JoinNotifications.svelte";
   import AutoAccept from "$lib/views/vrchat/AutoAccept.svelte";
@@ -37,6 +38,7 @@
     { id: "status", label: "Status" },
     { id: "brightness", label: "Brightness" },
     { id: "audio", label: "Audio" },
+    { id: "performance", label: "Performance" },
     {
       id: "vrchat",
       label: "VRChat",
@@ -139,6 +141,8 @@
           <BrightnessView />
         {:else if active === "audio"}
           <AudioView />
+        {:else if active === "performance"}
+          <PerformanceView />
         {:else}
           <OscView />
         {/if}

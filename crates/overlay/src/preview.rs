@@ -102,6 +102,9 @@ fn sample_config() -> Config {
     cfg.sleep.detection_enabled = true;
     cfg.sleep.detection_poses = ["On my back", "Left side", "Right side"].iter().map(|n| SleepPose { name: n.to_string(), gravity: [0.0, 0.0, 1.0] }).collect();
     cfg.brightness.enabled = true;
+    cfg.performance.enabled = true;
+    cfg.performance.on_sleep.render_scale_percent = Some(50);
+    cfg.performance.on_sleep.fps_divisor = Some(2);
     cfg.vrchat.sleeping_pose.enabled = true;
     cfg.vrchat.join_notifications.enabled = true;
     // Three night profiles; the live settings match the second.

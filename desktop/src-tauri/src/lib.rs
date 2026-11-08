@@ -23,6 +23,7 @@ mod brightness;
 mod osc;
 mod oscquery;
 mod overlay_launcher;
+mod perf;
 mod safety_net;
 mod schedule;
 mod sound;
@@ -67,6 +68,8 @@ pub(crate) struct Engine {
     friends: Option<Vec<Friend>>,
     /// The currently-ringing wake-up alarm, if any (dropping it stops the sound).
     alarm: Option<sound::Alarm>,
+    /// Per-phase render scale / fps cap / refresh rate via vrctl.
+    perf: perf::Perf,
 }
 
 impl Engine {
@@ -92,6 +95,7 @@ impl Engine {
             last_position: SleepPosition::Upright,
             friends: None,
             alarm: None,
+            perf: perf::Perf::spawn(),
         }
     }
 
@@ -300,6 +304,9 @@ impl Engine {
             let level = self.audio_level(phase);
             self.apply_audio(level);
         }
+        // GPU power: lower resolution / frame rate going to sleep, restore the
+        // Awake values on wake (however we woke).
+        self.perf.transition(&self.config.performance, prev_phase, phase);
         self.send_osc(phase);
         self.run_command(phase);
         // Sleeping-pose feet: lock on sleep, unlock on wake.
@@ -349,7 +356,21 @@ impl Engine {
         s.overlay_running = self.last_overlay_seen.is_some_and(|t| t.elapsed().as_secs() < 3);
         s.osc_target = osc::resolve_target(&self.config.osc, self.osc_target).map(|a| a.to_string());
         s.audio_target = self.audio_target.lock().unwrap().clone();
+        s.performance = self.perf.status();
         s
+    }
+
+    /// On quit: if we're not Awake, put the Awake performance values back
+    /// (best effort, bounded wait). Takes the engine lock only briefly.
+    fn restore_performance_on_quit(engine: &Shared) {
+        let (perf, cfg, phase) = {
+            let g = engine.lock().unwrap();
+            (g.perf.clone(), g.config.performance.clone(), g.state.sleep_phase)
+        };
+        if phase != SleepPhase::Awake {
+            log::info!("quitting while {phase:?}: restoring the awake performance settings");
+            perf.restore_awake_blocking(&cfg, phase);
+        }
     }
 
     // --- used by the VRChat watcher (crate-internal) ---
@@ -452,6 +473,14 @@ fn apply_brightness(engine: tauri::State<Shared>, which: String) {
     let mut g = engine.lock().unwrap();
     let level = g.brightness_level(phase_from_str(&which));
     g.preview_brightness(level);
+}
+
+/// Apply a phase's performance values now (preview), regardless of the feature
+/// switch. `which` is awake/prepare/sleep.
+#[tauri::command]
+fn apply_performance(engine: tauri::State<Shared>, which: String) {
+    let g = engine.lock().unwrap();
+    g.perf.preview(&g.config.performance, g.state.sleep_phase, phase_from_str(&which));
 }
 
 /// Send a phase's OSC message list now (preview). `which` is awake/prepare/sleep.
@@ -747,6 +776,7 @@ pub fn run() {
             apply_brightness,
             send_osc,
             apply_audio,
+            apply_performance,
             test_sound,
             test_command,
             test_alarm,
@@ -780,6 +810,7 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => show_main(app),
                     "quit" => {
+                        Engine::restore_performance_on_quit(&app.state::<Shared>());
                         overlay_launcher::stop(&app.state::<OverlayChild>());
                         app.exit(0);
                     }
@@ -807,6 +838,7 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.hide();
                 } else {
+                    Engine::restore_performance_on_quit(&app.state::<Shared>());
                     overlay_launcher::stop(&app.state::<OverlayChild>());
                     app.exit(0);
                 }

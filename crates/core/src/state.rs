@@ -3,6 +3,8 @@
 // `Config`, which is the persisted settings both sides edit.
 use serde::{Deserialize, Serialize};
 
+use crate::perf::PerfApplied;
+
 /// The sleep state machine: Awake → Prepare → Sleep (and back to Awake).
 /// Each phase has its own brightness/fan + OSC automations.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -74,4 +76,17 @@ pub struct State {
     pub alarm_active: bool,
     /// True while the in-headset overlay/core is running and serving IPC.
     pub overlay_running: bool,
+    /// Per-phase performance (vrctl): what's currently applied, and the last
+    /// problem running vrctl, if any.
+    pub performance: PerformanceState,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerformanceState {
+    /// The values NemuriXR last set through vrctl (`None` = not changed by us).
+    pub applied: PerfApplied,
+    /// The last vrctl failure (missing binary, non-zero exit, timeout), if any.
+    /// Cleared by the next fully successful apply.
+    pub error: Option<String>,
 }

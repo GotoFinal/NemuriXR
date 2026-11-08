@@ -11,6 +11,7 @@ export const stopAlarm = () => invoke("stop_alarm");
 export const applyBrightness = (which: SleepPhase) => invoke("apply_brightness", { which });
 export const sendOsc = (which: SleepPhase) => invoke("send_osc", { which });
 export const applyAudio = (which: SleepPhase) => invoke("apply_audio", { which });
+export const applyPerformance = (which: SleepPhase) => invoke("apply_performance", { which });
 export const testCommand = (which: SleepPhase) => invoke("test_command", { which });
 export const testSleepingPose = (which: "back" | "front" | "left" | "right") =>
   invoke("test_sleeping_pose", { which });

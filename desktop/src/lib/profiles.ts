@@ -1,7 +1,7 @@
 // Night profiles: helpers shared by the Profiles page and the hints on the
 // sections a profile bundles (Auto-Accept, Status Automations, Join
 // Notifications). The matching rule mirrors `NightProfile::matches` in core.
-import type { AutoAcceptConfig, Config, JoinNotifyConfig, NightProfile, NightSettings, ProfileIcon, StatusConfig } from "./types";
+import type { AutoAcceptConfig, Config, JoinNotifyConfig, NightProfile, NightSettings, PerformanceLevel, ProfileIcon, StatusConfig } from "./types";
 
 /** Structural equality for the plain JSON objects config is made of. */
 export function deepEqual(a: unknown, b: unknown): boolean {
@@ -26,12 +26,14 @@ function nightOf(cfg: Config): NightSettings {
     osc: cfg.osc,
     commands: cfg.commands,
     safety_net: cfg.safety_net,
+    performance: cfg.performance,
   });
 }
 
 /** The fields a profile doesn't own — taken from the live config so they neither
  * count for matching nor get clobbered on apply: calibrated sleep poses +
- * tolerance, the VRChat log dir, the OSC connection. Mirrors
+ * tolerance, the VRChat log dir, the OSC connection, the vrctl path (and all of
+ * Performance for profiles saved before it existed). Mirrors
  * `NightSettings::adopt_globals` in core — keep the two lists the same. */
 function adoptGlobals(s: NightSettings, cfg: Config) {
   s.sleep.detection_poses = clone(cfg.sleep.detection_poses);
@@ -40,6 +42,8 @@ function adoptGlobals(s: NightSettings, cfg: Config) {
   s.osc.host = cfg.osc.host;
   s.osc.port = cfg.osc.port;
   s.osc.use_oscquery = cfg.osc.use_oscquery;
+  s.performance = s.performance ? s.performance : clone(cfg.performance);
+  s.performance.vrctl_path = cfg.performance.vrctl_path;
 }
 
 export function profileMatches(p: NightProfile, cfg: Config): boolean {
@@ -74,6 +78,7 @@ export function applyProfile(cfg: Config, i: number) {
   cfg.osc = s.osc;
   cfg.commands = s.commands;
   cfg.safety_net = s.safety_net;
+  if (s.performance) cfg.performance = s.performance;
 }
 
 export const PROFILE_ICONS: { id: ProfileIcon; label: string }[] = [
@@ -132,6 +137,8 @@ export function describeProfile(p: NightProfile, nameOf: (id: string) => string)
   const au = s.audio.on_sleep;
   if (s.audio.enabled && au.set_volume) asleep.push(`volume ${au.volume}%`);
   if (s.audio.enabled && au.set_mic) asleep.push(au.mic_muted ? "mic muted" : "mic on");
+  const pf = s.performance;
+  if (pf?.enabled) asleep.push(...describePerformance(pf.on_sleep));
   if (asleep.length) out.push(`Asleep: ${asleep.join(", ")}`);
 
   // Getting there and back.
@@ -157,5 +164,15 @@ export function describeProfile(p: NightProfile, nameOf: (id: string) => string)
   if (extras.length) out.push(`Also: ${extras.join(" · ")}`);
   return out;
 }
+
+/** Short labels for a phase's performance targets (only what it changes). */
+export function describePerformance(l: PerformanceLevel): string[] {
+  const out: string[] = [];
+  if (l.render_scale_percent != null) out.push(`${l.render_scale_percent}% resolution`);
+  if (l.fps_divisor != null) out.push(FPS_LABEL[l.fps_divisor] ?? `fps ÷${l.fps_divisor}`);
+  if (l.refresh_hz != null) out.push(`${l.refresh_hz} Hz`);
+  return out;
+}
+const FPS_LABEL: Record<number, string> = { 1: "full frame rate", 2: "half frame rate", 3: "third frame rate" };
 
 const POSE_PRESET: Record<string, string> = { gogo_loco: "GoGo Loco", gorone: "ごろ寝 EX", custom: "custom OSC" };
