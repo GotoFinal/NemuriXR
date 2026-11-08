@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { app, save, saveSoon } from "$lib/state.svelte";
+  import { app, goTo, save, saveSoon } from "$lib/state.svelte";
   import GlassCard from "$lib/components/GlassCard.svelte";
   import Toggle from "$lib/components/Toggle.svelte";
   import Slider from "$lib/components/Slider.svelte";
@@ -49,6 +49,14 @@
         <Toggle bind:checked={sa.only_when_sleep} label="Only when sleeping" onchange={save} />
       </div>
     </div>
+    {#if app.config.vrchat.sleep_status.enabled}
+      <p class="hint">
+        <button class="link" onclick={() => goTo("vrchat", "sleepstatus")}>Sleep Status</button> is on too:
+        {app.config.vrchat.sleep_status.priority === "sleep_wins"
+          ? "a status set for the current sleep phase wins over this one."
+          : "this one wins while it's active; the sleep status fills in otherwise."}
+      </p>
+    {/if}
   {/if}
 </GlassCard>
 
@@ -92,6 +100,20 @@
   .txt .d {
     color: hsl(var(--muted-foreground));
     font-size: 12.5px;
+  }
+  .hint {
+    margin: 6px 0 0;
+    font-size: 12.5px;
+    color: hsl(var(--muted-foreground));
+  }
+  .link {
+    background: none;
+    border: none;
+    color: hsl(var(--primary));
+    cursor: pointer;
+    font: inherit;
+    padding: 0;
+    text-decoration: underline;
   }
   select {
     height: 36px;

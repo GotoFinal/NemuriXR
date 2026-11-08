@@ -57,8 +57,11 @@ pub struct State {
     pub player_count: u32,
     /// Current VRChat world/instance name, if in one.
     pub vrchat_world: Option<String>,
-    /// Current VRChat status string, if known.
+    /// Current VRChat status (API value, e.g. "ask me"), if known — as last
+    /// seen at sign-in, in a status update we sent, or from the pipeline.
     pub vrchat_status: Option<String>,
+    /// Current VRChat status description, if known.
+    pub vrchat_status_description: Option<String>,
     /// Which brightness backend is in use ("Bigscreen Beyond", "libmonado", or none).
     pub brightness_backend: Option<String>,
     /// Resolved VRChat OSC target (host:port) when discovered, else None.

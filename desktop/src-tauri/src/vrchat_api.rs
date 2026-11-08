@@ -105,6 +105,9 @@ pub struct Api {
     two_factor_cookie: Option<String>,
     pub user_id: Option<String>,
     pub username: Option<String>,
+    /// Our account's status + description as last seen (see `observe_user`).
+    status: Option<String>,
+    status_description: Option<String>,
     limiter: RateLimiter,
 }
 
@@ -117,7 +120,16 @@ impl Api {
             .build()
             .unwrap_or_else(|_| Client::new());
         let mut api =
-            Self { client, auth_cookie: None, two_factor_cookie: None, user_id: None, username: None, limiter: RateLimiter::default() };
+            Self {
+            client,
+            auth_cookie: None,
+            two_factor_cookie: None,
+            user_id: None,
+            username: None,
+            status: None,
+            status_description: None,
+            limiter: RateLimiter::default(),
+        };
         api.load_cookies();
         api
     }
@@ -156,8 +168,10 @@ impl Api {
         }
     }
 
-    /// Decline an invite request by responding with one of the request-response
-    /// message templates.
+    /// Answer an invite or invite request without accepting it
+    /// (`POST /invite/{notificationId}/response` with `responseSlot`). For an
+    /// invite request the slot is one of your `requestResponse` messages; for
+    /// an invite, one of your `response` messages (see `message_kind`).
     pub fn respond_invite(&mut self, notification_id: &str, slot: u32) -> bool {
         if !self.limiter.allow("invite", 12) {
             log::warn!("VRChat: invite response rate-limited, skipping");
@@ -178,8 +192,9 @@ impl Api {
         }
     }
 
-    /// Fetch a message-template list. `kind` is "message" (invite messages) or
-    /// "requestResponse" (decline messages). 12 slots (0–11).
+    /// Fetch a message-template list. `kind` is "message" (invite messages),
+    /// "response" (replies to invites) or "requestResponse" (replies to invite
+    /// requests). 12 slots (0–11).
     pub fn messages(&mut self, kind: &str) -> Result<Vec<InviteMessage>, String> {
         let kind = message_kind(kind);
         let Some(uid) = self.user_id.clone() else { return Err("Not signed in".into()) };
@@ -250,26 +265,67 @@ impl Api {
         }
     }
 
-    /// Set the account status (e.g. "join me", "ask me", "busy").
-    pub fn set_status(&mut self, status: &str) -> bool {
+    /// Set the account status ("join me" / "active" / "ask me" / "busy")
+    /// and/or its description in one `PUT /users/{id}`; `None` fields are left
+    /// out of the request (unchanged). Rate-limited by the "status" bucket.
+    pub fn set_status(&mut self, status: Option<&str>, description: Option<&str>) -> bool {
         let Some(uid) = self.user_id.clone() else { return false };
+        if status.is_none() && description.is_none() {
+            return true;
+        }
         if !self.limiter.allow("status", 6) {
             log::warn!("VRChat: status change rate-limited, skipping");
             return false;
         }
-        match self
-            .client
-            .put(format!("{API}/users/{uid}"))
-            .header("Cookie", self.cookie_header())
-            .json(&serde_json::json!({ "status": status }))
-            .send()
-        {
-            Ok(r) => r.status().is_success(),
+        let mut body = serde_json::json!({});
+        if let Some(s) = status {
+            body["status"] = serde_json::json!(s);
+        }
+        if let Some(d) = description {
+            body["statusDescription"] = serde_json::json!(d);
+        }
+        match self.client.put(format!("{API}/users/{uid}")).header("Cookie", self.cookie_header()).json(&body).send() {
+            Ok(r) if r.status().is_success() => {
+                // The reply is the updated user; fall back to what we sent.
+                let user: Value = r.json().unwrap_or(Value::Null);
+                self.observe_user(&user);
+                if user.get("status").is_none() {
+                    if let Some(s) = status {
+                        self.status = Some(s.to_string());
+                    }
+                }
+                if user.get("statusDescription").is_none() {
+                    if let Some(d) = description {
+                        self.status_description = Some(d.to_string());
+                    }
+                }
+                true
+            }
+            Ok(r) => {
+                log::warn!("VRChat set status returned {}", r.status());
+                false
+            }
             Err(e) => {
                 log::warn!("VRChat set status failed: {e}");
                 false
             }
         }
+    }
+
+    /// Take `status` / `statusDescription` from a user object (from
+    /// /auth/user, a status update reply, or a pipeline `user-update`).
+    pub fn observe_user(&mut self, user: &Value) {
+        if let Some(s) = user.get("status").and_then(Value::as_str) {
+            self.status = Some(s.to_string());
+        }
+        if let Some(d) = user.get("statusDescription").and_then(Value::as_str) {
+            self.status_description = Some(d.to_string());
+        }
+    }
+
+    /// The status / description as last seen (None = not known yet).
+    pub fn observed_status(&self) -> (Option<String>, Option<String>) {
+        (self.status.clone(), self.status_description.clone())
     }
 
     /// Start a friends-list fetch (counted once against the global cap).
@@ -368,6 +424,7 @@ impl Api {
         if let (Some(id), Some(name)) = (body.get("id").and_then(Value::as_str), body.get("displayName").and_then(Value::as_str)) {
             self.user_id = Some(id.to_string());
             self.username = Some(name.to_string());
+            self.observe_user(&body);
             self.persist_cookies();
             return LoginOutcome::LoggedIn { username: name.to_string() };
         }
@@ -398,6 +455,7 @@ impl Api {
             (Some(id), Some(name)) => {
                 self.user_id = Some(id.to_string());
                 self.username = Some(name.to_string());
+                self.observe_user(&body);
                 Ok(true)
             }
             _ => Ok(false),
@@ -445,6 +503,8 @@ impl Api {
         self.two_factor_cookie = None;
         self.user_id = None;
         self.username = None;
+        self.status = None;
+        self.status_description = None;
         store_secret(KEY_AUTH, None);
         store_secret(KEY_2FA, None);
     }
@@ -455,9 +515,12 @@ fn net_error(e: reqwest::Error) -> String {
 }
 
 /// Whitelist the message type so it can't be turned into an arbitrary path.
+/// "message" = invite messages (sent with an invite), "response" = replies to
+/// an invite, "requestResponse" = replies to an invite request.
 fn message_kind(kind: &str) -> &'static str {
     match kind {
         "requestResponse" => "requestResponse",
+        "response" => "response",
         _ => "message",
     }
 }
@@ -603,3 +666,41 @@ fn load_secret(key: &str) -> Option<String> {
 
 /// Thread-safe handle managed by Tauri.
 pub type SharedApi = std::sync::Arc<Mutex<Api>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_kinds_are_whitelisted() {
+        assert_eq!(message_kind("message"), "message");
+        assert_eq!(message_kind("response"), "response");
+        assert_eq!(message_kind("requestResponse"), "requestResponse");
+        assert_eq!(message_kind("../../auth/user"), "message");
+    }
+
+    #[test]
+    fn status_is_read_from_user_objects() {
+        let mut api = Api {
+            client: Client::new(),
+            auth_cookie: None,
+            two_factor_cookie: None,
+            user_id: None,
+            username: None,
+            status: None,
+            status_description: None,
+            limiter: RateLimiter::default(),
+        };
+        api.observe_user(&serde_json::json!({ "status": "ask me", "statusDescription": "zzz" }));
+        assert_eq!(api.observed_status(), (Some("ask me".into()), Some("zzz".into())));
+        api.observe_user(&serde_json::json!({ "status": "busy" }));
+        assert_eq!(api.observed_status(), (Some("busy".into()), Some("zzz".into())), "missing fields are kept");
+    }
+
+    #[test]
+    fn status_bucket_caps_at_six_per_minute() {
+        let mut l = RateLimiter::default();
+        let ok = (0..10).filter(|_| l.allow("status", 6)).count();
+        assert_eq!(ok, 6);
+    }
+}

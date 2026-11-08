@@ -274,6 +274,10 @@ pub struct VrchatConfig {
     pub join_notifications: JoinNotifyConfig,
     pub status_automations: StatusConfig,
     pub sleeping_pose: SleepingPoseConfig,
+    /// Per-phase VRChat status + description (Awake / Prepare / Sleep).
+    pub sleep_status: SleepStatusConfig,
+    /// Reply to invites / invite requests with a message while asleep.
+    pub sleep_auto_reply: SleepAutoReplyConfig,
 }
 
 /// While asleep, send OSC to lie your avatar in the direction you're physically
@@ -340,7 +344,7 @@ pub struct JoinNotifyConfig {
     pub friends_only: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum VrcStatus {
     JoinMe,
@@ -359,6 +363,171 @@ pub struct StatusConfig {
     pub below_status: VrcStatus,
     pub at_or_above_status: VrcStatus,
     pub only_when_sleep: bool,
+}
+
+impl VrcStatus {
+    /// The value VRChat's API uses (`PUT /users/{id}` `status`).
+    pub fn api_str(self) -> &'static str {
+        match self {
+            VrcStatus::JoinMe => "join me",
+            VrcStatus::Active => "active",
+            VrcStatus::AskMe => "ask me",
+            VrcStatus::Busy => "busy",
+        }
+    }
+
+    /// Parse VRChat's API value (`"offline"` and unknown values → `None`).
+    pub fn from_api(s: &str) -> Option<Self> {
+        match s {
+            "join me" => Some(VrcStatus::JoinMe),
+            "active" => Some(VrcStatus::Active),
+            "ask me" => Some(VrcStatus::AskMe),
+            "busy" => Some(VrcStatus::Busy),
+            _ => None,
+        }
+    }
+}
+
+// ---- Sleep status (status per sleep phase) --------------------------------
+
+/// VRChat's limit on the status description, in characters.
+pub const STATUS_DESCRIPTION_MAX: usize = 32;
+
+/// Make a status description acceptable to VRChat: control characters
+/// (newlines, tabs, …) dropped, surrounding whitespace trimmed, and cut to
+/// [`STATUS_DESCRIPTION_MAX`] characters.
+pub fn sanitize_status_description(s: &str) -> String {
+    let cleaned: String = s.chars().filter(|c| !c.is_control()).collect();
+    cleaned.trim().chars().take(STATUS_DESCRIPTION_MAX).collect::<String>().trim_end().to_string()
+}
+
+/// True when `s` is already what [`sanitize_status_description`] would make of it.
+pub fn status_description_is_valid(s: &str) -> bool {
+    sanitize_status_description(s) == s
+}
+
+/// Which automation decides your status when both want to set it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusPriority {
+    /// A status set for the current sleep phase wins; the player-count
+    /// automation only decides in phases that leave the status unchanged.
+    #[default]
+    SleepWins,
+    /// The player-count automation wins whenever it's active (in a world, and
+    /// in its "only when sleep mode" window); the phase status fills in otherwise.
+    PlayerCountWins,
+}
+
+/// One phase's status target. Each `None` = leave it unchanged.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PhaseStatus {
+    pub status: Option<VrcStatus>,
+    /// Status description (≤ 32 characters; sanitized before it's sent).
+    /// `Some("")` clears it.
+    pub description: Option<String>,
+}
+
+/// Switch your VRChat status (and its description) as you fall asleep and
+/// wake up — e.g. Busy · "Sleeping zzz" while asleep.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SleepStatusConfig {
+    pub enabled: bool,
+    pub on_wake: PhaseStatus,
+    pub on_prepare: PhaseStatus,
+    pub on_sleep: PhaseStatus,
+    /// On waking, put back the status / description you had before this
+    /// automation changed them (for whatever Awake leaves unchanged).
+    pub restore_on_wake: bool,
+    pub priority: StatusPriority,
+}
+
+impl SleepStatusConfig {
+    pub fn for_phase(&self, phase: crate::SleepPhase) -> &PhaseStatus {
+        match phase {
+            crate::SleepPhase::Awake => &self.on_wake,
+            crate::SleepPhase::Prepare => &self.on_prepare,
+            crate::SleepPhase::Sleep => &self.on_sleep,
+        }
+    }
+}
+
+// ---- Sleep auto-reply (answer invites while asleep) -----------------------
+
+/// Whose invites / invite requests get the sleep auto-reply.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyAudience {
+    #[default]
+    Everyone,
+    /// Only the listed users.
+    Whitelist,
+    /// Everyone except the listed users.
+    Blacklist,
+}
+
+/// Highest VRChat message slot (slots are 0–11).
+pub const MAX_MESSAGE_SLOT: u32 = 11;
+
+/// While asleep, answer incoming invites and invite requests with one of your
+/// VRChat response messages (e.g. "Sleeping right now, talk later!"). Invite
+/// requests that Auto-Accept accepts are still accepted first.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SleepAutoReplyConfig {
+    pub enabled: bool,
+    /// Also reply while preparing for sleep (not just while asleep).
+    pub also_when_preparing: bool,
+    /// Reply to `invite` notifications (someone invites you).
+    pub reply_to_invites: bool,
+    /// Slot (0–11) of your `response` messages used for invites.
+    pub invite_reply_slot: u32,
+    /// Reply to `requestInvite` notifications (someone asks you for an invite).
+    pub reply_to_requests: bool,
+    /// Slot (0–11) of your `requestResponse` messages used for invite requests.
+    pub request_reply_slot: u32,
+    pub audience: ReplyAudience,
+    /// VRChat user ids for the white/blacklist.
+    pub player_ids: Vec<String>,
+}
+
+impl Default for SleepAutoReplyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            also_when_preparing: false,
+            reply_to_invites: true,
+            invite_reply_slot: 0,
+            reply_to_requests: true,
+            request_reply_slot: 0,
+            audience: ReplyAudience::Everyone,
+            player_ids: Vec::new(),
+        }
+    }
+}
+
+impl SleepAutoReplyConfig {
+    /// Replying in this phase?
+    pub fn active_in(&self, phase: crate::SleepPhase) -> bool {
+        self.enabled
+            && match phase {
+                crate::SleepPhase::Sleep => true,
+                crate::SleepPhase::Prepare => self.also_when_preparing,
+                crate::SleepPhase::Awake => false,
+            }
+    }
+
+    /// Does `user_id` get the reply under the audience setting?
+    pub fn includes(&self, user_id: &str) -> bool {
+        let listed = self.player_ids.iter().any(|id| id == user_id);
+        match self.audience {
+            ReplyAudience::Everyone => true,
+            ReplyAudience::Whitelist => listed,
+            ReplyAudience::Blacklist => !listed,
+        }
+    }
 }
 
 // ---- Night profiles -------------------------------------------------------
@@ -395,6 +564,11 @@ pub struct NightSettings {
     /// `None` in profiles saved before Performance existed: such a profile
     /// doesn't own these settings and leaves the live ones alone.
     pub performance: Option<PerformanceConfig>,
+    /// True once a profile records Sleep Status and Sleep Auto-Reply
+    /// (`vrchat.sleep_status` / `vrchat.sleep_auto_reply`). Profiles saved
+    /// before those existed have it false: they don't own those settings and
+    /// leave the live ones alone (like `performance: None`).
+    pub includes_sleep_social: bool,
 }
 
 impl NightSettings {
@@ -409,6 +583,7 @@ impl NightSettings {
             commands: cfg.commands.clone(),
             safety_net: cfg.safety_net.clone(),
             performance: Some(cfg.performance.clone()),
+            includes_sleep_social: true,
         }
     }
 
@@ -424,6 +599,11 @@ impl NightSettings {
         self.osc.use_oscquery = cfg.osc.use_oscquery;
         let perf = self.performance.get_or_insert_with(|| cfg.performance.clone());
         perf.vrctl_path = cfg.performance.vrctl_path.clone();
+        if !self.includes_sleep_social {
+            self.vrchat.sleep_status = cfg.vrchat.sleep_status.clone();
+            self.vrchat.sleep_auto_reply = cfg.vrchat.sleep_auto_reply.clone();
+            self.includes_sleep_social = true;
+        }
     }
 }
 
@@ -781,6 +961,12 @@ mod tests {
         evil.vrchat.auto_accept.player_ids.clear();
         evil.vrchat.log_dir = "/etc".into();
         evil.auto_launch_overlay = false;
+        evil.vrchat.sleep_status.enabled = true;
+        evil.vrchat.sleep_status.on_sleep.description = Some("pwned".into());
+        evil.vrchat.sleep_auto_reply.enabled = true;
+        evil.vrchat.sleep_auto_reply.audience = ReplyAudience::Whitelist;
+        evil.vrchat.sleep_auto_reply.player_ids = vec!["usr_evil".into()];
+        evil.vrchat.sleep_auto_reply.request_reply_slot = 7;
         // …plus the changes the overlay may legitimately make.
         evil.brightness.enabled = true;
         evil.vrchat.auto_accept.enabled = true;
@@ -800,6 +986,8 @@ mod tests {
         assert_eq!(live.vrchat.auto_accept.player_ids, vec!["usr_friend".to_string()]);
         assert!(live.vrchat.log_dir.is_empty());
         assert!(live.auto_launch_overlay);
+        assert!(live.vrchat.sleep_status == SleepStatusConfig::default(), "sleep status is desktop-only");
+        assert!(live.vrchat.sleep_auto_reply == SleepAutoReplyConfig::default(), "auto-reply is desktop-only");
         assert!(live.brightness.enabled && live.vrchat.auto_accept.enabled && live.sleep.detection_enabled);
         assert_eq!(live.sleep.detection_poses.len(), 1, "non-finite pose dropped");
     }
@@ -831,6 +1019,79 @@ mod tests {
         // Existing config files load with the feature off.
         let c: Config = serde_json::from_str("{}").unwrap();
         assert!(!c.performance.enabled && c.performance.on_sleep == PerformanceLevel::default());
+    }
+
+    #[test]
+    fn profiles_carry_sleep_status_and_auto_reply_and_old_ones_leave_them_alone() {
+        let mut cfg = Config::default();
+        cfg.vrchat.sleep_status.enabled = true;
+        cfg.vrchat.sleep_status.on_sleep =
+            PhaseStatus { status: Some(VrcStatus::Busy), description: Some("Sleeping zzz".into()) };
+        cfg.vrchat.sleep_auto_reply.enabled = true;
+        cfg.vrchat.sleep_auto_reply.request_reply_slot = 3;
+        cfg.profiles.push(NightProfile::from_config(&cfg, "Quiet", ProfileIcon::Moon));
+        assert!(cfg.profiles[0].settings.includes_sleep_social);
+
+        // A profile saved before these settings existed: no keys for them at all.
+        let mut old = serde_json::to_value(NightProfile::from_config(&cfg, "Old", ProfileIcon::House)).unwrap();
+        let s = old["settings"].as_object_mut().unwrap();
+        s.remove("includes_sleep_social");
+        let v = s["vrchat"].as_object_mut().unwrap();
+        v.remove("sleep_status");
+        v.remove("sleep_auto_reply");
+        let old: NightProfile = serde_json::from_value(old).unwrap();
+        assert!(!old.settings.includes_sleep_social);
+        cfg.profiles.push(old);
+
+        // Editing the live sleep status: the old profile still matches.
+        cfg.vrchat.sleep_status.on_sleep.status = Some(VrcStatus::AskMe);
+        assert_eq!(cfg.active_profile(), Some(1));
+        cfg.apply_profile(0);
+        assert_eq!(cfg.vrchat.sleep_status.on_sleep.status, Some(VrcStatus::Busy));
+        cfg.vrchat.sleep_auto_reply.request_reply_slot = 9;
+        cfg.apply_profile(1);
+        assert_eq!(cfg.vrchat.sleep_auto_reply.request_reply_slot, 9, "old profile keeps the live auto-reply");
+        assert!(cfg.vrchat.sleep_status.enabled);
+
+        // Existing config files load with both features off.
+        let c: Config = serde_json::from_str(r#"{"vrchat":{}}"#).unwrap();
+        assert!(!c.vrchat.sleep_status.enabled && !c.vrchat.sleep_auto_reply.enabled);
+    }
+
+    #[test]
+    fn status_descriptions_fit_vrchat() {
+        assert_eq!(sanitize_status_description("  Sleeping zzz \n"), "Sleeping zzz");
+        assert_eq!(sanitize_status_description("a\tb\u{7}c"), "abc");
+        let long = "z".repeat(40);
+        assert_eq!(sanitize_status_description(&long).chars().count(), STATUS_DESCRIPTION_MAX);
+        // Counted in characters, not bytes.
+        let kana = "おやすみ".repeat(10);
+        assert_eq!(sanitize_status_description(&kana).chars().count(), STATUS_DESCRIPTION_MAX);
+        assert!(status_description_is_valid("Sleeping zzz"));
+        assert!(status_description_is_valid(""));
+        assert!(!status_description_is_valid(&long));
+        assert!(!status_description_is_valid(" padded"));
+        assert_eq!(VrcStatus::from_api(VrcStatus::AskMe.api_str()), Some(VrcStatus::AskMe));
+        assert_eq!(VrcStatus::from_api("offline"), None);
+    }
+
+    #[test]
+    fn auto_reply_phase_and_audience() {
+        use crate::SleepPhase;
+        let mut r = SleepAutoReplyConfig { enabled: true, ..Default::default() };
+        assert!(r.active_in(SleepPhase::Sleep));
+        assert!(!r.active_in(SleepPhase::Prepare));
+        assert!(!r.active_in(SleepPhase::Awake));
+        r.also_when_preparing = true;
+        assert!(r.active_in(SleepPhase::Prepare));
+        r.player_ids = vec!["usr_a".into()];
+        assert!(r.includes("usr_a") && r.includes("usr_b"));
+        r.audience = ReplyAudience::Whitelist;
+        assert!(r.includes("usr_a") && !r.includes("usr_b"));
+        r.audience = ReplyAudience::Blacklist;
+        assert!(!r.includes("usr_a") && r.includes("usr_b"));
+        r.enabled = false;
+        assert!(!r.active_in(SleepPhase::Sleep));
     }
 
     #[test]

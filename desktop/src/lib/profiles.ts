@@ -1,7 +1,18 @@
 // Night profiles: helpers shared by the Profiles page and the hints on the
 // sections a profile bundles (Auto-Accept, Status Automations, Join
 // Notifications). The matching rule mirrors `NightProfile::matches` in core.
-import type { AutoAcceptConfig, Config, JoinNotifyConfig, NightProfile, NightSettings, PerformanceLevel, ProfileIcon, StatusConfig } from "./types";
+import type {
+  AutoAcceptConfig,
+  Config,
+  JoinNotifyConfig,
+  NightProfile,
+  NightSettings,
+  PerformanceLevel,
+  PhaseStatus,
+  ProfileIcon,
+  SleepAutoReplyConfig,
+  StatusConfig,
+} from "./types";
 
 /** Structural equality for the plain JSON objects config is made of. */
 export function deepEqual(a: unknown, b: unknown): boolean {
@@ -27,13 +38,15 @@ function nightOf(cfg: Config): NightSettings {
     commands: cfg.commands,
     safety_net: cfg.safety_net,
     performance: cfg.performance,
+    includes_sleep_social: true,
   });
 }
 
 /** The fields a profile doesn't own — taken from the live config so they neither
  * count for matching nor get clobbered on apply: calibrated sleep poses +
  * tolerance, the VRChat log dir, the OSC connection, the vrctl path (and all of
- * Performance for profiles saved before it existed). Mirrors
+ * Performance, or Sleep Status + Sleep Auto-Reply, for profiles saved before
+ * those existed). Mirrors
  * `NightSettings::adopt_globals` in core — keep the two lists the same. */
 function adoptGlobals(s: NightSettings, cfg: Config) {
   s.sleep.detection_poses = clone(cfg.sleep.detection_poses);
@@ -44,6 +57,11 @@ function adoptGlobals(s: NightSettings, cfg: Config) {
   s.osc.use_oscquery = cfg.osc.use_oscquery;
   s.performance = s.performance ? s.performance : clone(cfg.performance);
   s.performance.vrctl_path = cfg.performance.vrctl_path;
+  if (!s.includes_sleep_social) {
+    s.vrchat.sleep_status = clone(cfg.vrchat.sleep_status);
+    s.vrchat.sleep_auto_reply = clone(cfg.vrchat.sleep_auto_reply);
+    s.includes_sleep_social = true;
+  }
 }
 
 export function profileMatches(p: NightProfile, cfg: Config): boolean {
@@ -100,7 +118,7 @@ export const ICON_PATHS: Record<ProfileIcon, string> = {
   moon: "M12.7 2a8 8 0 1 0 9.3 9.3 7 7 0 0 1-9.3-9.3Z",
 };
 
-const STATUS_LABEL = { join_me: "Join Me", active: "Active", ask_me: "Ask Me", busy: "Busy" } as const;
+export const STATUS_LABEL = { join_me: "Join Me", active: "Active", ask_me: "Ask Me", busy: "Busy" } as const;
 
 /** Short human lines describing what a profile does — only what's switched on. */
 export function describeProfile(p: NightProfile, nameOf: (id: string) => string): string[] {
@@ -128,6 +146,19 @@ export function describeProfile(p: NightProfile, nameOf: (id: string) => string)
   }
   const sa: StatusConfig = s.vrchat.status_automations;
   if (sa.enabled) out.push(`Status ${STATUS_LABEL[sa.below_status]} → ${STATUS_LABEL[sa.at_or_above_status]} at ${sa.player_limit} players`);
+  // Old profiles (saved before these existed) don't carry them: say nothing.
+  const ss = s.includes_sleep_social === false ? undefined : s.vrchat.sleep_status;
+  if (ss?.enabled) {
+    const asleep = describePhaseStatus(ss.on_sleep);
+    const parts = [asleep ? `asleep ${asleep}` : "", ss.restore_on_wake ? "restored on wake" : ""].filter(Boolean);
+    if (parts.length) out.push(`Sleep status: ${parts.join(" · ")}`);
+  }
+  const ar: SleepAutoReplyConfig | undefined = s.includes_sleep_social === false ? undefined : s.vrchat.sleep_auto_reply;
+  if (ar?.enabled && (ar.reply_to_invites || ar.reply_to_requests)) {
+    const what = [ar.reply_to_invites ? "invites" : "", ar.reply_to_requests ? "requests" : ""].filter(Boolean).join(" & ");
+    const who = ar.audience === "everyone" ? "" : ar.audience === "whitelist" ? ` · ${ar.player_ids.length} listed` : ` · except ${ar.player_ids.length}`;
+    out.push(`Auto-reply to ${what} while asleep${who}`);
+  }
   const jn: JoinNotifyConfig = s.vrchat.join_notifications;
   if (jn.enabled) out.push(`Join sounds${jn.friends_only ? " for friends" : ""}${jn.only_when_alone ? " when alone" : ""}`);
 
@@ -163,6 +194,14 @@ export function describeProfile(p: NightProfile, nameOf: (id: string) => string)
   if (s.commands.enabled) extras.push("commands");
   if (extras.length) out.push(`Also: ${extras.join(" · ")}`);
   return out;
+}
+
+/** "Busy · “Sleeping zzz”" for a phase's status target ("" = leaves it unchanged). */
+export function describePhaseStatus(p: PhaseStatus): string {
+  const parts: string[] = [];
+  if (p.status) parts.push(STATUS_LABEL[p.status]);
+  if (p.description != null) parts.push(p.description === "" ? "no description" : `“${p.description}”`);
+  return parts.join(" · ");
 }
 
 /** Short labels for a phase's performance targets (only what it changes). */

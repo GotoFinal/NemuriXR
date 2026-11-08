@@ -1,9 +1,11 @@
-// VRChat automation engine: auto-accept invite requests + status automations.
+// VRChat automation engine: auto-accept invite requests, the sleep auto-reply
+// to invites / invite requests, and the status automations (player count +
+// sleep phase). The decisions themselves live in `vrchat_sleep`.
 //
 // Anti-spam by design: we do NOT poll the VRChat API for state. Invite requests
 // arrive in real time over the pipeline websocket; the current world / instance /
 // player count come from the log watcher. The only API calls are the actions
-// themselves (invite, hide notification, set status), each rate-limited.
+// themselves (invite, respond, hide notification, set status), each rate-limited.
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,9 +15,13 @@ use tungstenite::http::header::USER_AGENT;
 use tungstenite::http::HeaderValue;
 use tungstenite::Message;
 
-use nemurixr_core::config::{ListMode, VrcStatus};
+use nemurixr_core::config::VrcStatus;
 
 use crate::vrchat_api::SharedApi;
+use crate::vrchat_sleep::{
+    admit, decide, player_count_status, Handled, InviteAction, InviteCtx, NotifKind, Observed, StatusController,
+    StatusInputs, StatusPush,
+};
 use crate::Engine;
 
 const UA: &str = concat!("NemuriXR/", env!("CARGO_PKG_VERSION"), " (https://github.com/eidenz/nemurixr)");
@@ -58,7 +64,7 @@ fn spawn_friends_refresh(engine: Arc<Mutex<Engine>>, api: SharedApi) {
     });
 }
 
-// ---- pipeline websocket → auto-accept --------------------------------------
+// ---- pipeline websocket → auto-accept / auto-reply --------------------------------------
 
 /// Next reconnect delay: double, capped at `RECONNECT_MAX`.
 fn next_backoff(d: Duration) -> Duration {
@@ -79,6 +85,8 @@ fn spawn_pipeline(engine: Arc<Mutex<Engine>>, api: SharedApi) {
         // The session token the pipeline rejected: don't retry it — wait until
         // the user signs in again (a new token) instead.
         let mut rejected: Option<String> = None;
+        // Notifications already acted on (kept across reconnects).
+        let mut handled = Handled::default();
         loop {
             let Some(token) = api.lock().unwrap().auth_token() else {
                 // Not logged in yet; wait and re-check.
@@ -115,7 +123,7 @@ fn spawn_pipeline(engine: Arc<Mutex<Engine>>, api: SharedApi) {
                                     auth_failed = true;
                                     break;
                                 }
-                                handle_message(txt.as_str(), &engine, &api);
+                                handle_message(txt.as_str(), &engine, &api, &mut handled);
                             }
                             Ok(Message::Close(_)) => break,
                             Ok(_) => {} // ping/pong/binary — tungstenite auto-pongs
@@ -147,17 +155,32 @@ fn spawn_pipeline(engine: Arc<Mutex<Engine>>, api: SharedApi) {
     });
 }
 
-fn handle_message(text: &str, engine: &Arc<Mutex<Engine>>, api: &SharedApi) {
+/// A pipeline message's `content`: a JSON-encoded string (how notifications
+/// arrive) or, defensively, an inline object.
+fn pipeline_content(msg: &Value) -> Option<Value> {
+    match msg.get("content")? {
+        Value::String(s) => serde_json::from_str(s).ok(),
+        v @ Value::Object(_) => Some(v.clone()),
+        _ => None,
+    }
+}
+
+fn handle_message(text: &str, engine: &Arc<Mutex<Engine>>, api: &SharedApi, handled: &mut Handled) {
     let Ok(msg) = serde_json::from_str::<Value>(text) else { return };
-    if msg.get("type").and_then(Value::as_str) != Some("notification") {
-        return;
+    match msg.get("type").and_then(Value::as_str) {
+        Some("notification") => {}
+        Some("user-update") => {
+            // Our own profile changed (e.g. you set a status in-game): keep the
+            // observed status current so the status automations don't fight it.
+            if let Some(user) = pipeline_content(&msg).and_then(|c| c.get("user").cloned()) {
+                api.lock().unwrap().observe_user(&user);
+            }
+            return;
+        }
+        _ => return,
     }
-    // `content` is a JSON-encoded string of the notification object.
-    let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
-    let Ok(notif) = serde_json::from_str::<Value>(content) else { return };
-    if notif.get("type").and_then(Value::as_str) != Some("requestInvite") {
-        return;
-    }
+    let Some(notif) = pipeline_content(&msg) else { return };
+    let Some(kind) = notif.get("type").and_then(Value::as_str).and_then(NotifKind::from_type) else { return };
     let (Some(id), Some(sender)) =
         (notif.get("id").and_then(Value::as_str), notif.get("senderUserId").and_then(Value::as_str))
     else {
@@ -165,56 +188,45 @@ fn handle_message(text: &str, engine: &Arc<Mutex<Engine>>, api: &SharedApi) {
     };
     // Friendlier than the user id when VRChat includes it.
     let name = notif.get("senderUsername").and_then(Value::as_str).unwrap_or(sender);
-    maybe_accept(engine, api, id, sender, name);
+    respond(engine, api, handled, kind, id, sender, name);
 }
 
-fn maybe_accept(engine: &Arc<Mutex<Engine>>, api: &SharedApi, notif_id: &str, sender: &str, sender_name: &str) {
-    // Evaluate conditions against a quick snapshot, then drop the engine lock
-    // before any network call.
-    enum Action {
-        Accept { instance: String, message_slot: Option<u32> },
-        Decline { slot: u32 },
-        Ignore,
-    }
-
+/// Handle an incoming invite / invite request: auto-accept, sleep auto-reply,
+/// decline message or nothing (see `vrchat_sleep::decide` for the order), at
+/// most once per notification.
+fn respond(
+    engine: &Arc<Mutex<Engine>>,
+    api: &SharedApi,
+    handled: &mut Handled,
+    kind: NotifKind,
+    notif_id: &str,
+    sender: &str,
+    sender_name: &str,
+) {
+    // Decide against a quick snapshot, then drop the engine lock before any
+    // network call.
     let action = {
         let g = engine.lock().unwrap();
-        let aa = &g.config.vrchat.auto_accept;
-        // The feature is "active" (handling requests) only when enabled and, if
-        // gated, while sleeping. When inactive we leave requests to the user.
-        if !aa.enabled || (aa.only_when_sleep && !g.state.sleep_phase.is_active()) {
-            Action::Ignore
-        } else {
-            let listed = aa.player_ids.iter().any(|id| id == sender);
-            let listed_ok = match aa.list_mode {
-                ListMode::Whitelist => listed,
-                ListMode::Blacklist => !listed,
-            };
-            let under_limit = !aa.max_players_enabled || g.state.player_count < aa.max_players;
-            if listed_ok && under_limit {
-                match g.vrchat_instance.clone() {
-                    Some(instance) => {
-                        let slot = aa.invite_message_enabled.then_some(aa.invite_message_slot);
-                        Action::Accept { instance, message_slot: slot }
-                    }
-                    None => {
-                        log::warn!("auto-accept: no current instance known yet; skipping");
-                        Action::Ignore
-                    }
-                }
-            } else if aa.decline_message_enabled {
-                Action::Decline { slot: aa.decline_message_slot }
-            } else {
-                Action::Ignore
-            }
-        }
+        let ctx = InviteCtx {
+            phase: g.state.sleep_phase,
+            player_count: g.state.player_count,
+            instance: g.vrchat_instance.as_deref(),
+            auto_accept: &g.config.vrchat.auto_accept,
+            auto_reply: &g.config.vrchat.sleep_auto_reply,
+        };
+        decide(kind, sender, &ctx)
+    };
+    let action = admit(handled, notif_id, sender, action, Instant::now());
+    let what = match kind {
+        NotifKind::Invite => "invite",
+        NotifKind::RequestInvite => "invite request",
     };
 
     // Do the network action, then drop the api lock before touching the engine.
     let notice = {
         let mut a = api.lock().unwrap();
         match action {
-            Action::Accept { instance, message_slot } => {
+            InviteAction::Accept { instance, message_slot } => {
                 if a.invite_user(sender, &instance, message_slot) {
                     a.hide_notification(notif_id);
                     log::info!("auto-accepted invite request from {sender}");
@@ -223,7 +235,16 @@ fn maybe_accept(engine: &Arc<Mutex<Engine>>, api: &SharedApi, notif_id: &str, se
                     None
                 }
             }
-            Action::Decline { slot } => {
+            InviteAction::SleepReply { slot } => {
+                if a.respond_invite(notif_id, slot) {
+                    a.hide_notification(notif_id);
+                    log::info!("sleep auto-reply sent to {sender}'s {what}");
+                    Some(format!("Replied to {sender_name}'s {what} (asleep)"))
+                } else {
+                    None
+                }
+            }
+            InviteAction::Decline { slot } => {
                 if a.respond_invite(notif_id, slot) {
                     a.hide_notification(notif_id);
                     log::info!("declined invite request from {sender} with a message");
@@ -232,7 +253,7 @@ fn maybe_accept(engine: &Arc<Mutex<Engine>>, api: &SharedApi, notif_id: &str, se
                     None
                 }
             }
-            Action::Ignore => None,
+            InviteAction::Ignore => None,
         }
     };
     if let Some(msg) = notice {
@@ -240,58 +261,77 @@ fn maybe_accept(engine: &Arc<Mutex<Engine>>, api: &SharedApi, notif_id: &str, se
     }
 }
 
-// ---- status automation (player-count crossing) -----------------------------
+// ---- status automations (player count + sleep phase) -----------------------
 
-enum Eval {
-    Inactive,
-    Active { above: bool, below: VrcStatus, at_or_above: VrcStatus },
-}
-
+/// One loop drives both status automations, so they never fight: each tick
+/// works out the status the player-count automation and the sleep status want
+/// (by the configured priority) and pushes only what changed.
 fn spawn_status_automation(engine: Arc<Mutex<Engine>>, api: SharedApi) {
     std::thread::spawn(move || {
-        let mut prev_above: Option<bool> = None;
+        let mut ctl = StatusController::default();
+        let mut signed_in = false;
         loop {
             std::thread::sleep(Duration::from_secs(3));
-            let eval = {
-                let g = engine.lock().unwrap();
-                let sa = &g.config.vrchat.status_automations;
-                if !sa.enabled
-                    || g.state.vrchat_world.is_none()
-                    || (sa.only_when_sleep && !g.state.sleep_phase.is_active())
-                {
-                    Eval::Inactive
-                } else {
-                    Eval::Active {
-                        above: g.state.player_count >= sa.player_limit,
-                        below: sa.below_status,
-                        at_or_above: sa.at_or_above_status,
-                    }
-                }
+            let (logged_in, observed) = {
+                let a = api.lock().unwrap();
+                let (status, description) = a.observed_status();
+                (a.user_id.is_some(), Observed { status, description })
             };
-            match eval {
-                Eval::Inactive => prev_above = None, // re-apply when it becomes active again
-                Eval::Active { above, below, at_or_above } => {
-                    if prev_above != Some(above) {
-                        prev_above = Some(above);
-                        let status = vrc_status_str(if above { at_or_above } else { below });
-                        let ok = api.lock().unwrap().set_status(status);
-                        if ok {
-                            log::info!("status automation -> {status}");
-                            engine.lock().unwrap().notify(format!("Status → {status}"));
-                        }
-                    }
+            {
+                let mut g = engine.lock().unwrap();
+                g.state.vrchat_status = observed.status.clone();
+                g.state.vrchat_status_description = observed.description.clone();
+            }
+            if !logged_in {
+                if signed_in {
+                    ctl.signed_out();
+                    signed_in = false;
                 }
+                continue;
+            }
+            signed_in = true;
+            // Outside the engine lock: it scans /proc for the VRChat process.
+            let in_game = crate::vrchat::vrchat_running();
+            let push = {
+                let g = engine.lock().unwrap();
+                let phase = g.state.sleep_phase;
+                let pc = player_count_status(
+                    &g.config.vrchat.status_automations,
+                    g.state.vrchat_world.is_some(),
+                    phase,
+                    g.state.player_count,
+                );
+                let inputs = StatusInputs { phase, cfg: &g.config.vrchat.sleep_status, player_count: pc, observed: &observed, in_game };
+                ctl.tick(&inputs, Instant::now())
+            };
+            let Some(push) = push else { continue };
+            let status = push.status.map(VrcStatus::api_str);
+            let ok = api.lock().unwrap().set_status(status, push.description.as_deref());
+            ctl.settle(ok, Instant::now());
+            if ok {
+                let text = status_notice(&push);
+                log::info!("status automation -> {text}");
+                engine.lock().unwrap().notify(text);
             }
         }
     });
 }
 
-fn vrc_status_str(s: VrcStatus) -> &'static str {
-    match s {
-        VrcStatus::JoinMe => "join me",
-        VrcStatus::Active => "active",
-        VrcStatus::AskMe => "ask me",
-        VrcStatus::Busy => "busy",
+/// "Status → Busy · Sleeping zzz" for the toast.
+fn status_notice(p: &StatusPush) -> String {
+    let status = p.status.map(|s| match s {
+        VrcStatus::JoinMe => "Join Me",
+        VrcStatus::Active => "Active",
+        VrcStatus::AskMe => "Ask Me",
+        VrcStatus::Busy => "Busy",
+    });
+    match (status, p.description.as_deref()) {
+        (Some(s), Some("")) => format!("Status → {s} · description cleared"),
+        (Some(s), Some(d)) => format!("Status → {s} · {d}"),
+        (Some(s), None) => format!("Status → {s}"),
+        (None, Some("")) => "Status description cleared".to_string(),
+        (None, Some(d)) => format!("Status description → {d}"),
+        (None, None) => "Status unchanged".to_string(),
     }
 }
 
@@ -317,6 +357,26 @@ mod tests {
         assert!(pipeline_auth_error(r#"{"err":"authToken doesn't correspond with an active session"}"#));
         assert!(!pipeline_auth_error(r#"{"type":"notification","content":"{}"}"#));
         assert!(!pipeline_auth_error("not json"));
+    }
+
+    #[test]
+    fn reads_pipeline_content_as_string_or_object() {
+        let m: Value = serde_json::from_str(r#"{"type":"notification","content":"{\"type\":\"invite\",\"id\":\"not_1\"}"}"#).unwrap();
+        assert_eq!(pipeline_content(&m).unwrap()["id"], "not_1");
+        let m: Value = serde_json::from_str(r#"{"type":"user-update","content":{"user":{"status":"busy"}}}"#).unwrap();
+        assert_eq!(pipeline_content(&m).unwrap()["user"]["status"], "busy");
+        let m: Value = serde_json::from_str(r#"{"type":"notification","content":"not json"}"#).unwrap();
+        assert!(pipeline_content(&m).is_none());
+    }
+
+    #[test]
+    fn status_notices_read_naturally() {
+        let p = StatusPush { status: Some(VrcStatus::Busy), description: Some("Sleeping zzz".into()) };
+        assert_eq!(status_notice(&p), "Status → Busy · Sleeping zzz");
+        let p = StatusPush { status: Some(VrcStatus::AskMe), description: None };
+        assert_eq!(status_notice(&p), "Status → Ask Me");
+        let p = StatusPush { status: None, description: Some(String::new()) };
+        assert_eq!(status_notice(&p), "Status description cleared");
     }
 
     #[test]

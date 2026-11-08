@@ -33,6 +33,7 @@ mod update;
 mod vrchat;
 mod vrchat_api;
 mod vrchat_feature;
+mod vrchat_sleep;
 
 use overlay_launcher::OverlayChild;
 
@@ -315,7 +316,9 @@ impl Engine {
             SleepPhase::Awake => self.sleeping_pose_feet(false),
             SleepPhase::Prepare => {}
         }
-        // Future: VRChat status automations also fire here.
+        // VRChat status (sleep status) follows the phase from the status loop
+        // in `vrchat_feature`; the invite auto-reply checks the phase per
+        // notification.
     }
 
     /// Run the user's command for `phase` (via `sh -c`), if enabled and non-empty.
@@ -696,7 +699,8 @@ pub fn run() {
         let v = vrc.clone();
         std::thread::spawn(move || v.lock().unwrap().restore());
     }
-    // VRChat automation engine: pipeline websocket (auto-accept) + status automations.
+    // VRChat automation engine: pipeline websocket (auto-accept, sleep auto-reply)
+    // + status automations (player count, sleep phase).
     vrchat_feature::spawn(engine.clone(), vrc.clone());
 
     // Auto-launch the in-headset overlay when a Monado session starts.

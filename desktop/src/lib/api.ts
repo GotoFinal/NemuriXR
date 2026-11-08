@@ -31,7 +31,9 @@ export const beyondStatus = () => invoke<BeyondStatus>("beyond_status");
 export const beyondRuleText = () => invoke<string>("beyond_rule_text");
 export const installBeyondRule = () => invoke("install_beyond_rule");
 
-export type MessageKind = "message" | "requestResponse";
+/** "message" = sent with an invite, "response" = reply to an invite,
+ * "requestResponse" = reply to an invite request. */
+export type MessageKind = "message" | "response" | "requestResponse";
 
 // VRChat account
 export const vrchatStatus = () => invoke<LoginStatus>("vrchat_status");

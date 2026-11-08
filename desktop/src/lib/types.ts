@@ -97,6 +97,32 @@ export interface StatusConfig {
   at_or_above_status: VrcStatus;
   only_when_sleep: boolean;
 }
+export type StatusPriority = "sleep_wins" | "player_count_wins";
+/** One phase's status target; each `null` = leave it unchanged. */
+export interface PhaseStatus {
+  status: VrcStatus | null;
+  /** ≤ 32 characters; "" clears it. */
+  description: string | null;
+}
+export interface SleepStatusConfig {
+  enabled: boolean;
+  on_wake: PhaseStatus;
+  on_prepare: PhaseStatus;
+  on_sleep: PhaseStatus;
+  restore_on_wake: boolean;
+  priority: StatusPriority;
+}
+export type ReplyAudience = "everyone" | "whitelist" | "blacklist";
+export interface SleepAutoReplyConfig {
+  enabled: boolean;
+  also_when_preparing: boolean;
+  reply_to_invites: boolean;
+  invite_reply_slot: number; // `response` message slot (0–11)
+  reply_to_requests: boolean;
+  request_reply_slot: number; // `requestResponse` message slot (0–11)
+  audience: ReplyAudience;
+  player_ids: string[];
+}
 export interface SleepingPoseConfig {
   enabled: boolean;
   preset: string; // "gogo_loco" | "gorone" | "custom"
@@ -114,6 +140,8 @@ export interface VrchatConfig {
   join_notifications: JoinNotifyConfig;
   status_automations: StatusConfig;
   sleeping_pose: SleepingPoseConfig;
+  sleep_status: SleepStatusConfig;
+  sleep_auto_reply: SleepAutoReplyConfig;
 }
 export type OscArg =
   | { kind: "bool"; value: boolean }
@@ -153,6 +181,9 @@ export interface NightSettings {
   safety_net: SafetyNetConfig;
   /** Missing/null in profiles saved before Performance existed (they leave it alone). */
   performance?: PerformanceConfig | null;
+  /** False in profiles saved before Sleep Status / Sleep Auto-Reply existed
+   * (they leave `vrchat.sleep_status` / `vrchat.sleep_auto_reply` alone). */
+  includes_sleep_social?: boolean;
 }
 /** A night profile: a named snapshot of the settings that change night to night. */
 export interface NightProfile {
@@ -204,6 +235,7 @@ export interface State {
   player_count: number;
   vrchat_world: string | null;
   vrchat_status: string | null;
+  vrchat_status_description: string | null;
   brightness_backend: string | null;
   osc_target: string | null;
   audio_target: string | null;

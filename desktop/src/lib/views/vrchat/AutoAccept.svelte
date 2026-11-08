@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { app, save, saveSoon, loadVrchatFriends } from "$lib/state.svelte";
+  import { app, goTo, save, saveSoon, loadVrchatFriends } from "$lib/state.svelte";
   import GlassCard from "$lib/components/GlassCard.svelte";
   import Toggle from "$lib/components/Toggle.svelte";
   import Slider from "$lib/components/Slider.svelte";
@@ -74,6 +74,12 @@
         placeholder="e.g. Sleeping right now — catch you later!"
       />
     </div>
+    <p class="hint">
+      Requests Auto-Accept doesn't accept get the
+      <button class="link" onclick={() => goTo("vrchat", "sleepreply")}>Sleep Auto-Reply</button>
+      while you're asleep{app.config.vrchat.sleep_auto_reply.enabled ? "" : " (off right now)"}, and the decline message
+      otherwise.
+    </p>
 
     <div class="list-head">
       <strong>{aa.list_mode === "whitelist" ? "Whitelist" : "Blacklist"}</strong>
@@ -139,6 +145,20 @@
   select:focus {
     outline: none;
     border-color: hsl(var(--primary) / 0.6);
+  }
+  .hint {
+    margin: 6px 0 0;
+    font-size: 12.5px;
+    color: hsl(var(--muted-foreground));
+  }
+  .link {
+    background: none;
+    border: none;
+    color: hsl(var(--primary));
+    cursor: pointer;
+    font: inherit;
+    padding: 0;
+    text-decoration: underline;
   }
   .list-head {
     display: flex;

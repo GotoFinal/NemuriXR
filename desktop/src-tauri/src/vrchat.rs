@@ -225,7 +225,7 @@ fn log_is_stale(path: &Path) -> bool {
 /// "VRChat closed" from "VRChat idle" when the log is stale: a quiet log must not
 /// clear the roster unless VRChat is actually gone. Fail-safe — assumes running
 /// if `/proc` is unreadable, so an active session's roster is never wrongly wiped.
-fn vrchat_running() -> bool {
+pub fn vrchat_running() -> bool {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return true;
     };

@@ -16,6 +16,8 @@
   import JoinNotifications from "$lib/views/vrchat/JoinNotifications.svelte";
   import AutoAccept from "$lib/views/vrchat/AutoAccept.svelte";
   import StatusAutomations from "$lib/views/vrchat/StatusAutomations.svelte";
+  import SleepStatus from "$lib/views/vrchat/SleepStatus.svelte";
+  import SleepAutoReply from "$lib/views/vrchat/SleepAutoReply.svelte";
   import SleepingPose from "$lib/views/vrchat/SleepingPose.svelte";
   import SafetyNet from "$lib/views/vrchat/SafetyNet.svelte";
   import Profiles from "$lib/views/vrchat/Profiles.svelte";
@@ -46,7 +48,9 @@
         { id: "profiles", label: "Night Profiles" },
         { id: "join", label: "Join Notifications" },
         { id: "autoaccept", label: "Auto-Accept" },
+        { id: "sleepreply", label: "Sleep Auto-Reply" },
         { id: "statusauto", label: "Status Automations" },
+        { id: "sleepstatus", label: "Sleep Status" },
         { id: "sleepingpose", label: "Sleeping Pose" },
         { id: "safetynet", label: "Safety Net" },
       ],
@@ -111,8 +115,12 @@
               <JoinNotifications />
             {:else if sub === "autoaccept"}
               <AutoAccept />
+            {:else if sub === "sleepreply"}
+              <SleepAutoReply />
             {:else if sub === "statusauto"}
               <StatusAutomations />
+            {:else if sub === "sleepstatus"}
+              <SleepStatus />
             {:else if sub === "sleepingpose"}
               <SleepingPose />
             {:else}
