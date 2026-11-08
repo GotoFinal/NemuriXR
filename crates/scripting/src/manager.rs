@@ -6,6 +6,13 @@
 // failed stays failed until its file changes, you press Reload, or you switch
 // it off and on again. One that errored repeatedly is also switched off in the
 // config (through the host) so it doesn't come back on the next launch.
+//
+// Settings: what a script declared with `settings { … }` is remembered per
+// file version (from its last run, or a dry run of its top level when it's
+// switched off). Saving settings reloads the script through `reload_after`,
+// which debounces: a newer request for the same script pushes the restart back.
+// Live settings (`on_change` / `live = true`) and buttons don't restart it:
+// they go to the running script through `control`.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -16,7 +23,8 @@ use serde::Serialize;
 use crate::events::{Event, EventKind, Stamped};
 use crate::host::ScriptHost;
 use crate::log_buffer::LogBuffer;
-use crate::runtime::{Limits, Outcome, ScriptRunner};
+use crate::runtime::{Control, Limits, Outcome, ScriptRunner};
+use crate::settings::Declared;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,6 +60,8 @@ struct Entry {
     failed_sig: Option<FileSig>,
     was_enabled: bool,
     started_at_ms: Option<i64>,
+    /// What this file version's top level declared (last run or dry run).
+    declared: Option<(FileSig, Declared)>,
 }
 
 pub struct ScriptManager {
@@ -60,13 +70,22 @@ pub struct ScriptManager {
     limits: Limits,
     log: Arc<LogBuffer>,
     entries: Mutex<BTreeMap<String, Entry>>,
+    /// Debounced restarts (`reload_after`): file → when.
+    pending_reloads: Mutex<BTreeMap<String, Instant>>,
 }
 
 const SYSTEM: &str = "scripts";
 
 impl ScriptManager {
     pub fn new(dir: PathBuf, host: Arc<dyn ScriptHost>, limits: Limits) -> Arc<Self> {
-        Arc::new(ScriptManager { dir, host, limits, log: Arc::new(LogBuffer::new()), entries: Mutex::new(BTreeMap::new()) })
+        Arc::new(ScriptManager {
+            dir,
+            host,
+            limits,
+            log: Arc::new(LogBuffer::new()),
+            entries: Mutex::new(BTreeMap::new()),
+            pending_reloads: Mutex::new(BTreeMap::new()),
+        })
     }
 
     pub fn dir(&self) -> &Path {
@@ -111,8 +130,25 @@ impl ScriptManager {
 
     /// Rescan + reconcile (see the module docs).
     pub fn tick(&self) {
+        let due: Vec<String> = {
+            let mut p = self.pending_reloads.lock().unwrap();
+            let now = Instant::now();
+            let due: Vec<String> = p.iter().filter(|(_, t)| **t <= now).map(|(f, _)| f.clone()).collect();
+            for f in &due {
+                p.remove(f);
+            }
+            due
+        };
         let files = self.scan();
         let mut entries = self.entries.lock().unwrap();
+        for f in &due {
+            if let Some(e) = entries.get_mut(f) {
+                if e.run.is_some() {
+                    self.log.push(f, "info", "settings changed; reloading");
+                }
+                Self::restart(e);
+            }
+        }
         // Gone from disk.
         entries.retain(|name, e| {
             if files.contains_key(name) {
@@ -160,6 +196,7 @@ impl ScriptManager {
     /// Collect a finished thread's outcome.
     fn reap(&self, name: &str, e: &mut Entry) {
         let Some(outcome) = e.run.as_ref().and_then(ScriptRunner::outcome) else { return };
+        Self::remember_declared(e);
         e.run = None;
         match outcome {
             Outcome::Stopped => e.status = Some(ScriptStatus::Stopped),
@@ -200,6 +237,23 @@ impl ScriptManager {
         e.failed_sig = Some(sig);
     }
 
+    /// Keep what the running script declared for its file version.
+    fn remember_declared(e: &mut Entry) {
+        if let (Some(sig), Some(d)) = (e.sig, e.run.as_ref().and_then(ScriptRunner::declared)) {
+            e.declared = Some((sig, d));
+        }
+    }
+
+    /// Stop it and forget the failed state, so the next reconcile starts it
+    /// again (if it's enabled).
+    fn restart(e: &mut Entry) {
+        if let Some(r) = e.run.take() {
+            r.stop();
+        }
+        e.failed_sig = None;
+        e.sig = None;
+    }
+
     /// Restart one script (or all), clearing a failed state.
     pub fn reload(&self, file: Option<&str>) {
         {
@@ -208,14 +262,82 @@ impl ScriptManager {
                 if file.is_some_and(|f| f != name) {
                     continue;
                 }
-                if let Some(r) = e.run.take() {
-                    r.stop();
-                }
-                e.failed_sig = None;
-                e.sig = None;
+                Self::restart(e);
             }
         }
         self.tick();
+    }
+
+    /// Restart `file` once `delay` has passed without another request for it
+    /// (debounced; done by `tick`). Used when its settings change.
+    pub fn reload_after(&self, file: &str, delay: Duration) {
+        self.pending_reloads.lock().unwrap().insert(file.to_string(), Instant::now() + delay);
+    }
+
+    /// Hand a button press or a live setting's new value to `file` while it
+    /// runs. Err (with why) if it isn't running.
+    pub fn control(&self, file: &str, c: Control) -> Result<(), String> {
+        let mut entries = self.entries.lock().unwrap();
+        let Some(e) = entries.get_mut(file) else { return Err(format!("no script named {file}")) };
+        self.reap(file, e);
+        match &e.run {
+            Some(r) => r.control(c),
+            None => Err("the script isn't running".into()),
+        }
+    }
+
+    /// When the next debounced restart is due (so the caller can tick then).
+    pub fn next_reload(&self) -> Option<Instant> {
+        self.pending_reloads.lock().unwrap().values().min().copied()
+    }
+
+    /// What `file` declares with `settings { … }`. From the running script
+    /// (waiting up to 2 s for its top level), else from the last run of the
+    /// same file version, else from a dry run of the top level (see
+    /// `ScriptRunner::probe`). `Err` if there's no such script.
+    pub fn settings(&self, file: &str) -> Result<Declared, String> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let sig = loop {
+            let mut entries = self.entries.lock().unwrap();
+            let Some(e) = entries.get_mut(file) else { return Err(format!("no script named {file}")) };
+            self.reap(file, e);
+            if let Some(r) = &e.run {
+                if let Some(d) = r.declared() {
+                    Self::remember_declared(e);
+                    return Ok(d);
+                }
+                if Instant::now() < deadline {
+                    drop(entries);
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                return Err("the script is still starting; try again".into());
+            }
+            match (&e.declared, e.sig) {
+                (Some((s, d)), Some(sig)) if *s == sig => return Ok(d.clone()),
+                _ => break e.sig,
+            }
+        };
+        // Dry run, without holding the lock.
+        let path = self.dir.join(file);
+        let source = match std::fs::symlink_metadata(&path) {
+            Ok(md) if md.is_file() && md.len() <= crate::MAX_SCRIPT_BYTES => std::fs::read_to_string(&path).map_err(|e| e.to_string()),
+            Ok(_) => Err("not a script file (or too large)".to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        let declared = match source {
+            Ok(src) => ScriptRunner::probe(file, src, self.host.script_settings(file))
+                .unwrap_or(Declared { schema: None, error: Some("reading the settings took too long".into()) }),
+            Err(e) => Declared { schema: None, error: Some(format!("can't read the file: {e}")) },
+        };
+        if let Some(sig) = sig {
+            if let Some(e) = self.entries.lock().unwrap().get_mut(file) {
+                if e.sig == Some(sig) {
+                    e.declared = Some((sig, declared.clone()));
+                }
+            }
+        }
+        Ok(declared)
     }
 
     /// Stop everything (app quitting).

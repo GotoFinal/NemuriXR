@@ -889,7 +889,11 @@ pub fn run() {
             script_host::scripts_log,
             script_host::scripts_open_folder,
             script_host::scripts_read,
-            script_host::scripts_write
+            script_host::scripts_write,
+            script_host::scripts_settings,
+            script_host::scripts_check_settings,
+            script_host::scripts_set_settings,
+            script_host::scripts_press
         ])
         .setup(|app| {
             // System tray: left-click opens the window; the menu has Open + Quit.

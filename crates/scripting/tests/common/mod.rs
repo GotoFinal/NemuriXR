@@ -27,6 +27,8 @@ pub struct MockHost {
     pub allowed_commands: Mutex<HashSet<String>>,
     pub enabled: Mutex<HashMap<String, bool>>,
     pub disabled: Mutex<Vec<String>>,
+    /// file → stored settings (`scripting.settings[file]`).
+    pub settings: Mutex<HashMap<String, serde_json::Map<String, serde_json::Value>>>,
 }
 
 impl MockHost {
@@ -52,6 +54,12 @@ impl MockHost {
 
     pub fn clear_sends(&self) {
         self.sent.lock().unwrap().clear();
+    }
+
+    /// Store settings for `file` (a JSON object).
+    pub fn set_settings(&self, file: &str, values: serde_json::Value) {
+        let serde_json::Value::Object(m) = values else { panic!("settings must be an object") };
+        self.settings.lock().unwrap().insert(file.into(), m);
     }
 
     pub fn add_favorite(&self, user: &str) {
@@ -106,6 +114,9 @@ impl ScriptHost for MockHost {
         self.enabled.lock().unwrap().insert(file.into(), false);
         self.disabled.lock().unwrap().push(file.into());
     }
+    fn script_settings(&self, file: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+        self.settings.lock().unwrap().get(file).cloned()
+    }
 }
 
 pub struct Harness {
@@ -122,8 +133,13 @@ impl Harness {
     }
 
     pub fn start_with(src: &str, host: Arc<MockHost>, limits: Limits) -> Harness {
+        Self::start_named("test.lua", src, host, limits)
+    }
+
+    /// Start `src` as script file `name` (whose stored settings it gets).
+    pub fn start_named(name: &str, src: &str, host: Arc<MockHost>, limits: Limits) -> Harness {
         let log = Arc::new(LogBuffer::new());
-        let name = "test.lua".to_string();
+        let name = name.to_string();
         let runner = ScriptRunner::start(&name, src.to_string(), host.clone(), limits, log.clone());
         let h = Harness { host, log, runner, name };
         let ok = wait_for(Duration::from_secs(5), || h.logs().iter().any(|l| l == "started") || h.runner.outcome().is_some());

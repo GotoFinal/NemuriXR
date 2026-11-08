@@ -181,3 +181,42 @@ fn players_without_ids_are_keyed_by_name() {
     h.emit(Event::PlayerJoined(player("NoId", None, false)));
     assert!(quiet(&h).is_empty());
 }
+
+#[test]
+fn stored_settings_change_what_it_does() {
+    let host = host();
+    *host.phase.lock().unwrap() = "sleep".into();
+    host.set_param("Other", OscValue::Bool(true));
+    host.set_settings(
+        "test.lua",
+        serde_json::json!({
+            "grace_ms": 0,
+            "enable_param": "Other",
+            "quiet_when": "never",
+            "reset": ["Stage=1"],
+            "ignore": ["Bot"],
+            "verbose": false,
+        }),
+    );
+    let h = Harness::start_with(SRC, host, Limits::default());
+    h.emit(joined("Bot", "usr_bot"));
+    assert!(quiet(&h).is_empty(), "ignored by name");
+    h.emit(joined("A", "usr_a"));
+    assert_eq!(quiet(&h), ["Stage=1"], "no grace, own reset list, no quiet list while asleep");
+    h.host.set_param("Other", OscValue::Bool(false));
+    h.emit(joined("B", "usr_b"));
+    assert!(quiet(&h).is_empty(), "gated by the configured parameter");
+    assert!(!h.has_log("guard:"), "verbose off");
+}
+
+#[test]
+fn an_invalid_stored_setting_falls_back_to_its_default() {
+    let host = host();
+    host.set_settings("test.lua", serde_json::json!({ "grace_ms": -5, "reset": "Stage=1", "quiet_when": "sometimes" }));
+    let h = started(host);
+    for key in ["grace_ms", "reset", "quiet_when"] {
+        assert!(h.has_log(&format!("setting {key}: stored value")), "{key}: {:?}", h.logs());
+    }
+    h.emit(joined("A", "usr_a"));
+    assert_eq!(quiet(&h), RESET_SENDS, "defaults");
+}

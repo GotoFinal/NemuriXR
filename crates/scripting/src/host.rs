@@ -62,6 +62,11 @@ pub trait ScriptHost: Send + Sync + 'static {
     fn script_enabled(&self, file: &str) -> bool;
     /// Turn a script off in the config (after it errored repeatedly).
     fn disable_script(&self, file: &str);
+    /// The script's stored settings (`scripting.settings[file]`), as saved —
+    /// validated against what the script declares when it calls `settings`.
+    fn script_settings(&self, _file: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+        None
+    }
 }
 
 impl Me {

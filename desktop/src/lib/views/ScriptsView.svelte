@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy, tick } from "svelte";
   import GlassCard from "$lib/components/GlassCard.svelte";
+  import ScriptSettings from "$lib/components/ScriptSettings.svelte";
   import Toggle from "$lib/components/Toggle.svelte";
   import {
     NEW_SCRIPT_TEMPLATE,
@@ -37,6 +38,9 @@
   let dirty = $state(false);
   let editorMsg = $state("");
   let closeArmed = $state(false);
+
+  // the script whose Settings panel is open
+  let settingsFor = $state<string | null>(null);
 
   // commands (edited locally, saved explicitly)
   let commands = $state<NamedCommand[]>([]);
@@ -222,12 +226,22 @@
             <span class="name mono">{s.file}</span>
             <span class="status {s.status}">{s.status}</span>
             <span class="grow"></span>
+            <button
+              class="btn tonal state-layer small"
+              class:active={settingsFor === s.file}
+              onclick={() => (settingsFor = settingsFor === s.file ? null : s.file)}>Settings</button
+            >
             <button class="btn tonal state-layer small" onclick={() => edit(s.file)}>Edit</button>
             <button class="btn tonal state-layer small" onclick={() => reload(s.file)} disabled={!s.enabled}>Reload</button>
             <Toggle checked={s.enabled} label={`Enable ${s.file}`} onchange={() => toggleScript(s.file, !s.enabled)} />
           </div>
           {#if s.last_error}
             <pre class="lasterr">{s.last_error}</pre>
+          {/if}
+          {#if settingsFor === s.file}
+            {#key s.file}
+              <ScriptSettings file={s.file} running={s.status === "running"} />
+            {/key}
           {/if}
         </div>
       {:else}
@@ -489,6 +503,9 @@
     height: 30px;
     padding: 0 12px;
     font-size: 12.5px;
+  }
+  .btn.small.active {
+    outline: 1px solid hsl(var(--primary) / 0.6);
   }
   .note {
     margin: 12px 0 0;

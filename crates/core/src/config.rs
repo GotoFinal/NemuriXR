@@ -1077,6 +1077,23 @@ impl Default for Config {
 
 // ---- Load / save ----------------------------------------------------------
 
+/// Write `path` through a temp file in the same folder + rename.
+fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.json");
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let r = (|| {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if r.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    r
+}
+
 pub fn config_path() -> String {
     let base = env::var("XDG_CONFIG_HOME")
         .ok()
@@ -1104,7 +1121,10 @@ impl Config {
             let _ = fs::create_dir_all(dir);
         }
         match serde_json::to_string_pretty(self) {
-            Ok(txt) => match fs::write(&path, txt) {
+            // A temp file renamed over the old one: a crash or kill mid-write
+            // never leaves a half-written config (which would load as the
+            // defaults and lose everything, scripts' on/off switches included).
+            Ok(txt) => match write_atomic(Path::new(&path), txt.as_bytes()) {
                 Ok(()) => log::info!("wrote {path}"),
                 Err(e) => log::warn!("failed to write {path}: {e}"),
             },

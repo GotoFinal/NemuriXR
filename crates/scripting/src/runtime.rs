@@ -48,6 +48,7 @@ use crate::events::{EventKind, Stamped};
 use crate::host::ScriptHost;
 use crate::log_buffer::LogBuffer;
 use crate::param_script::{self, ParamOps};
+use crate::settings::{self, Declared, Schema};
 use crate::value::{OscValue, ParamType};
 use crate::Interrupt;
 
@@ -113,7 +114,18 @@ pub enum Outcome {
 
 pub(crate) enum Msg {
     Event(Stamped),
+    Control(Control),
     Stop,
+}
+
+/// Something done to a running script from the Scripts tab.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Control {
+    /// A `button` setting was pressed: call its `on_click(cfg)`.
+    Press(String),
+    /// A live setting (`on_change` / `live = true`) has a new value: put it in
+    /// the script's settings table and call its `on_change(new, old, cfg)`.
+    Set { key: String, value: serde_json::Value },
 }
 
 type Token = Arc<AtomicBool>;
@@ -239,6 +251,9 @@ struct Shared {
     log: Arc<LogBuffer>,
     stop: AtomicBool,
     subscribed: AtomicU32,
+    /// What the top level declared (`None` until it has finished, or has
+    /// called `settings`).
+    declared: Mutex<Option<Declared>>,
 }
 
 impl Shared {
@@ -266,6 +281,15 @@ struct Ctx {
     /// Malformed `param_script` lines already warned about: line + text →
     /// (last warning, warnings suppressed since).
     bad_line_warns: RefCell<HashMap<String, (Instant, u32)>>,
+    /// The top level is running (`settings` may be called).
+    top_level: Cell<bool>,
+    /// `settings` was called.
+    settings_declared: Cell<bool>,
+    /// What `settings` declared, the table it returned, and the `on_change` /
+    /// `on_click` functions by key.
+    schema: RefCell<Option<Arc<Schema>>>,
+    cfg: RefCell<Option<Table>>,
+    callbacks: RefCell<HashMap<String, Function>>,
 }
 
 /// Warn about the same malformed `param_script` line at most this often.
@@ -417,6 +441,7 @@ impl Ctx {
             let next = self.timers.borrow().next_due().map_or(until, |d| d.min(until));
             match self.rx.recv_timeout(next.saturating_duration_since(now)) {
                 Ok(Msg::Event(ev)) => self.dispatch(lua, ev),
+                Ok(Msg::Control(c)) => self.control(lua, c),
                 Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => self.set_stop(),
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -485,8 +510,60 @@ impl Ctx {
             // A fresh table per handler, so one handler can't change what the
             // next one sees.
             match ev.event.to_lua(lua) {
-                Ok(arg) => self.invoke(lua, &h, Some(Value::Table(arg)), self.never.clone(), kind.name()),
+                Ok(arg) => self.invoke(lua, &h, Value::Table(arg), self.never.clone(), kind.name()),
                 Err(e) => self.handle_error(lua, kind.name(), &e),
+            }
+        }
+    }
+
+    /// A button press or a live setting change from the Scripts tab.
+    fn control(&self, lua: &Lua, c: Control) {
+        let schema = self.schema.borrow().clone();
+        let Some(schema) = schema else { return };
+        match c {
+            Control::Press(key) => {
+                let f = self.callbacks.borrow().get(&key).cloned();
+                match (schema.is_button(&key), f) {
+                    (true, Some(f)) => {
+                        self.info(format!("button {key:?} pressed"));
+                        let cfg = self.cfg.borrow().clone();
+                        self.invoke(lua, &f, cfg, self.never.clone(), &format!("button {key:?}"));
+                    }
+                    _ => self.warn(format!("no button {key:?}")),
+                }
+            }
+            Control::Set { key, value } => {
+                let Some(s) = schema.get(&key).filter(|s| s.live && !s.kind.is_button()) else {
+                    self.warn(format!("setting {key:?} can't change while the script runs"));
+                    return;
+                };
+                let value = match settings::validate(&s.kind, &value) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.warn(format!("setting {key}: {e}; ignored"));
+                        return;
+                    }
+                };
+                let cfg = self.cfg.borrow().clone();
+                let Some(cfg) = cfg else { return };
+                let swapped = (|| -> mlua::Result<(Value, Value)> {
+                    let new = settings::json_to_lua(lua, &value)?;
+                    let old: Value = cfg.raw_get(key.as_str())?;
+                    cfg.set_readonly(false);
+                    let r = cfg.raw_set(key.as_str(), new.clone());
+                    cfg.set_readonly(true);
+                    r.map(|()| (new, old))
+                })();
+                match swapped {
+                    Ok((new, old)) => {
+                        self.push_log("debug", format!("setting {key} = {value}"));
+                        let f = self.callbacks.borrow().get(&key).cloned();
+                        if let Some(f) = f {
+                            self.invoke(lua, &f, (new, old, cfg), self.never.clone(), &format!("on_change {key:?}"));
+                        }
+                    }
+                    Err(e) => self.handle_error(lua, &format!("setting {key}"), &e),
+                }
             }
         }
     }
@@ -530,7 +607,7 @@ impl Ctx {
                 (t.f, t.token, label, key)
             };
             let (f, token, label, key) = picked;
-            self.invoke(lua, &f, None, token.clone(), &label);
+            self.invoke(lua, &f, (), token.clone(), &label);
             if let Some(k) = key {
                 let mut ts = self.timers.borrow_mut();
                 if ts.debounce.get(&k).is_some_and(|(p, t)| p.is_none() && Arc::ptr_eq(t, &token)) {
@@ -552,12 +629,9 @@ impl Ctx {
         self.frames.borrow_mut().push(frame);
     }
 
-    fn invoke(&self, lua: &Lua, f: &Function, arg: Option<Value>, token: Token, what: &str) {
+    fn invoke(&self, lua: &Lua, f: &Function, args: impl IntoLuaMulti, token: Token, what: &str) {
         self.push_frame(lua, token);
-        let r = match arg {
-            Some(a) => f.call::<()>(a),
-            None => f.call::<()>(()),
-        };
+        let r = f.call::<()>(args);
         self.frames.borrow_mut().pop();
         if let Err(e) = r {
             self.handle_error(lua, what, &e);
@@ -623,6 +697,8 @@ impl Ctx {
     /// Let go of every Lua function this thread holds (before the state goes).
     fn release(&self) {
         self.handlers.borrow_mut().iter_mut().for_each(Vec::clear);
+        self.callbacks.borrow_mut().clear();
+        self.cfg.borrow_mut().take();
         let mut ts = self.timers.borrow_mut();
         ts.list.clear();
         ts.debounce.clear();
@@ -904,6 +980,35 @@ where
 }
 
 fn register_api(lua: &Lua, g: &Table, sc: &Rc<Ctx>) -> mlua::Result<()> {
+    // --- settings ---
+    host_fn(lua, g, sc, "settings", |lua, s, decl: Value| {
+        // Only the top level itself: not a handler or timer (those run in a
+        // frame of their own, also when they run during a top-level wait).
+        if !s.top_level.get() || s.frames.borrow().len() != 1 {
+            return Err(runtime_err("settings() can only be called at the top level of the script"));
+        }
+        if s.settings_declared.get() {
+            return Err(runtime_err("settings() can only be called once"));
+        }
+        let Value::Table(decl) = decl else {
+            return Err(runtime_err(format!("settings(): expected a table of settings, got {}", type_name(&decl))));
+        };
+        let (schema, callbacks) = settings::parse_schema(&decl).map_err(|e| runtime_err(format!("settings(): {e}")))?;
+        s.settings_declared.set(true);
+        let stored = s.host.script_settings(&s.shared.name);
+        let resolved = settings::resolve(&schema, stored.as_ref());
+        for (key, why) in &resolved.warnings {
+            s.warn(format!("setting {key}: {why}; using the default"));
+        }
+        let schema = Arc::new(schema);
+        *s.shared.declared.lock().unwrap() = Some(Declared { schema: Some(schema.clone()), error: None });
+        let cfg = settings::values_to_lua(lua, &resolved.values)?;
+        *s.schema.borrow_mut() = Some(schema);
+        *s.cfg.borrow_mut() = Some(cfg.clone());
+        *s.callbacks.borrow_mut() = callbacks.into_iter().collect();
+        Ok(cfg)
+    })?;
+
     // --- logging ---
     host_fn(lua, g, sc, "log", |_, s, v: Value| {
         s.info(v.to_string()?);
@@ -1038,12 +1143,29 @@ impl ScriptRunner {
     /// Compile and start `source` on a new thread. Compile errors are reported
     /// through `outcome()` like any other failure.
     pub fn start(name: &str, source: String, host: Arc<dyn ScriptHost>, limits: Limits, log: Arc<LogBuffer>) -> Self {
+        Self::spawn(name, source, host, limits, log, false)
+    }
+
+    /// A dry run of the top level, to read the script's settings: no host
+    /// access (sends, the chatbox and commands do nothing, lookups find
+    /// nothing; only `settings` sees the stored values), its own throwaway
+    /// log, a 1 s busy / 2 s total limit, and it ends right after the top
+    /// level. `None` if it didn't finish in time.
+    pub fn probe(name: &str, source: String, stored: Option<serde_json::Map<String, serde_json::Value>>) -> Option<Declared> {
+        let limits = Limits { busy_timeout: Duration::from_secs(1), total_timeout: Duration::from_secs(2), ..Limits::default() };
+        let r = Self::spawn(name, source, Arc::new(ProbeHost { stored }), limits, Arc::new(LogBuffer::new()), true);
+        r.wait_outcome(Duration::from_secs(3))?;
+        r.declared()
+    }
+
+    fn spawn(name: &str, source: String, host: Arc<dyn ScriptHost>, limits: Limits, log: Arc<LogBuffer>, probe: bool) -> Self {
         let (tx, rx) = sync_channel(limits.inbox);
         let shared = Arc::new(Shared {
             name: name.to_string(),
             log,
             stop: AtomicBool::new(false),
             subscribed: AtomicU32::new(0),
+            declared: Mutex::new(None),
         });
         let outcome = Arc::new(Mutex::new(None));
         let (sh, o) = (shared.clone(), outcome.clone());
@@ -1066,8 +1188,13 @@ impl ScriptRunner {
                     tripped: RefCell::new(None),
                     never: Arc::new(AtomicBool::new(false)),
                     bad_line_warns: RefCell::new(HashMap::new()),
+                    top_level: Cell::new(false),
+                    settings_declared: Cell::new(false),
+                    schema: RefCell::new(None),
+                    cfg: RefCell::new(None),
+                    callbacks: RefCell::new(HashMap::new()),
                 });
-                let result = thread_main(&ctx, source);
+                let result = thread_main(&ctx, source, probe);
                 *o.lock().unwrap() = Some(result);
             });
         if let Err(e) = spawned {
@@ -1095,6 +1222,25 @@ impl ScriptRunner {
 
     pub fn subscribed(&self, kind: EventKind) -> bool {
         self.shared.subscribed(kind)
+    }
+
+    /// Press a button / change a live setting (handled on the script's thread,
+    /// after anything already queued). Err if the script can't take it.
+    pub fn control(&self, c: Control) -> Result<(), String> {
+        if self.outcome().is_some() || self.shared.stop.load(Ordering::SeqCst) {
+            return Err("the script isn't running".into());
+        }
+        match self.tx.try_send(Msg::Control(c)) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err("the script is busy; try again".into()),
+            Err(TrySendError::Disconnected(_)) => Err("the script isn't running".into()),
+        }
+    }
+
+    /// The settings the script declared — `Some` once `settings { … }` has
+    /// run or the top level has finished (or failed).
+    pub fn declared(&self) -> Option<Declared> {
+        self.shared.declared.lock().unwrap().clone()
     }
 
     /// Ask the script to stop (returns at once; the thread winds down after
@@ -1128,23 +1274,75 @@ impl Drop for ScriptRunner {
     }
 }
 
-fn thread_main(sc: &Rc<Ctx>, source: String) -> Outcome {
+/// The host of a dry run: nothing gets out, nothing comes in except the
+/// stored settings.
+struct ProbeHost {
+    stored: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl ScriptHost for ProbeHost {
+    fn sleep_phase(&self) -> String {
+        "awake".into()
+    }
+    fn me(&self) -> crate::Me {
+        crate::Me::default()
+    }
+    fn players(&self) -> Vec<crate::Player> {
+        Vec::new()
+    }
+    fn param(&self, _: &str) -> Option<(ParamType, OscValue)> {
+        None
+    }
+    fn send_param(&self, _: &str, _: OscValue) {}
+    fn chatbox(&self, _: &str) -> bool {
+        false
+    }
+    fn is_favorite(&self, _: &str, _: &str) -> bool {
+        false
+    }
+    fn my_status(&self) -> crate::MyStatus {
+        crate::MyStatus::default()
+    }
+    fn run_command(&self, _: &str) -> Result<(), String> {
+        Err("not run in a dry run".into())
+    }
+    fn script_enabled(&self, _: &str) -> bool {
+        false
+    }
+    fn disable_script(&self, _: &str) {}
+    fn script_settings(&self, _: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+        self.stored.clone()
+    }
+}
+
+fn thread_main(sc: &Rc<Ctx>, source: String, probe: bool) -> Outcome {
     let (lua, env) = match build_lua(sc) {
         Ok(x) => x,
         Err(e) => {
             let message = format!("couldn't set up the script: {e}");
             sc.push_log("error", message.clone());
+            sc.top_level_done(Some(&message));
             return Outcome::Error { message, disabled: false };
         }
     };
-    let outcome = run(sc, &lua, env, source);
+    let outcome = run(sc, &lua, env, source, probe);
     // Let go of closures (and anything they captured) before the state.
     sc.release();
     drop(lua);
     outcome
 }
 
-fn run(sc: &Ctx, lua: &Lua, env: Table, source: String) -> Outcome {
+impl Ctx {
+    /// Record what the top level declared once it has finished (or failed).
+    fn top_level_done(&self, error: Option<&str>) {
+        let mut d = self.shared.declared.lock().unwrap();
+        let d = d.get_or_insert_with(Declared::default);
+        d.error = error.map(str::to_string);
+    }
+}
+
+/// `probe`: a dry run that only runs the top level (to read the settings).
+fn run(sc: &Ctx, lua: &Lua, env: Table, source: String, probe: bool) -> Outcome {
     // Text only: a precompiled (bytecode) chunk is never loaded.
     let chunk = lua
         .load(source.as_str())
@@ -1157,6 +1355,7 @@ fn run(sc: &Ctx, lua: &Lua, env: Table, source: String) -> Outcome {
         Err(e) => {
             let message = format!("compile error: {}", describe(&e, &sc.limits));
             sc.push_log("error", message.clone());
+            sc.top_level_done(Some(&message));
             return Outcome::Error { message, disabled: false };
         }
     };
@@ -1164,7 +1363,9 @@ fn run(sc: &Ctx, lua: &Lua, env: Table, source: String) -> Outcome {
 
     // Top level: registers handlers, sets up state.
     sc.push_frame(lua, sc.never.clone());
+    sc.top_level.set(true);
     let r = main.call::<()>(());
+    sc.top_level.set(false);
     sc.frames.borrow_mut().pop();
     drop(main);
     if let Err(e) = r {
@@ -1173,7 +1374,12 @@ fn run(sc: &Ctx, lua: &Lua, env: Table, source: String) -> Outcome {
         }
         let message = format!("startup failed: {}", describe(&e, &sc.limits));
         sc.push_log("error", message.clone());
+        sc.top_level_done(Some(&message));
         return Outcome::Error { message, disabled: false };
+    }
+    sc.top_level_done(None);
+    if probe {
+        return Outcome::Stopped;
     }
     sc.info("started");
 
@@ -1190,6 +1396,7 @@ fn run(sc: &Ctx, lua: &Lua, env: Table, source: String) -> Outcome {
             .map_or(Duration::from_millis(500), |d| d.saturating_duration_since(now).min(Duration::from_millis(500)));
         match sc.rx.recv_timeout(wait) {
             Ok(Msg::Event(ev)) => sc.dispatch(lua, ev),
+            Ok(Msg::Control(c)) => sc.control(lua, c),
             Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }

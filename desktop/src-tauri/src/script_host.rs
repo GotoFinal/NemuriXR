@@ -21,8 +21,10 @@ use serde::Serialize;
 use nemurixr_core::scripting::{NamedCommand, OscInputConfig, ScriptingConfig};
 use nemurixr_core::{SleepPhase, SleepTrigger};
 use nemurixr_scripting::chatbox::{self, Decision, Limiter};
+use nemurixr_scripting::settings::{self, Check, Declared, View};
 use nemurixr_scripting::{
-    Event, EventKind, Limits, LogLine, Me, MyStatus, OscValue, ParamType, Player, ScriptHost, ScriptInfo, ScriptManager,
+    Control, Event, EventKind, Limits, LogLine, Me, MyStatus, OscValue, ParamType, Player, ScriptHost, ScriptInfo,
+    ScriptManager,
 };
 
 use crate::osc_input::{OscInput, OscInputStatus};
@@ -109,6 +111,9 @@ struct ChatState {
 
 /// One command per name at most this often.
 const COMMAND_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A script restarts this long after its settings were last saved.
+const SETTINGS_RELOAD_DEBOUNCE: Duration = Duration::from_millis(400);
 
 impl AppHost {
     fn osc_target(&self) -> Option<SocketAddr> {
@@ -283,6 +288,10 @@ impl ScriptHost for AppHost {
         self.cfg.write().unwrap().scripts.insert(file.to_string(), false);
         self.pending_disable.lock().unwrap().push(file.to_string());
     }
+
+    fn script_settings(&self, file: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+        self.cfg.read().unwrap().settings.get(file).cloned()
+    }
 }
 
 /// Managed by Tauri for the Scripts tab.
@@ -339,7 +348,11 @@ pub fn spawn(engine: Shared, api: SharedApi) -> Scripts {
             } else {
                 o.stop();
             }
-            std::thread::sleep(Duration::from_secs(1));
+            // Once a second, or sooner for a debounced settings reload.
+            let wait = m.next_reload().map_or(Duration::from_secs(1), |t| {
+                t.saturating_duration_since(Instant::now()).clamp(Duration::from_millis(20), Duration::from_secs(1))
+            });
+            std::thread::sleep(wait);
         })
         .ok();
     Scripts { manager, host, osc_in }
@@ -466,4 +479,97 @@ pub fn scripts_write(s: tauri::State<Scripts>, file: String, text: String) -> Re
     std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
     s.manager.tick();
     Ok(())
+}
+
+// ---- per-script settings ----------------------------------------------------------
+//
+// Desktop-only like the rest of `scripting`: the overlay's IPC `SetConfig`
+// goes through `merge_overlay_changes`, which never copies the scripting
+// section, and `set_config` keeps the engine's copy (`keep_scripting`).
+
+/// What `file` declares (may run a dry run of its top level: off the async
+/// runtime's threads).
+async fn declared(s: &Scripts, file: &str) -> Result<Declared, String> {
+    check_name(file)?;
+    let (m, f) = (s.manager.clone(), file.to_string());
+    tauri::async_runtime::spawn_blocking(move || m.settings(&f)).await.map_err(|e| e.to_string())?
+}
+
+fn settings_view(s: &Scripts, file: &str, d: &Declared) -> View {
+    let cfg = s.host.cfg.read().unwrap();
+    View::build(file, d, cfg.settings.get(file))
+}
+
+/// The Settings panel of one script: schema, stored and effective values,
+/// warnings.
+#[tauri::command]
+pub async fn scripts_settings(s: tauri::State<'_, Scripts>, file: String) -> Result<View, String> {
+    let d = declared(&s, &file).await?;
+    Ok(settings_view(&s, &file, &d))
+}
+
+/// Check edits (key → value, `null` = default) without saving.
+#[tauri::command]
+pub async fn scripts_check_settings(
+    s: tauri::State<'_, Scripts>,
+    file: String,
+    values: serde_json::Map<String, serde_json::Value>,
+) -> Result<Check, String> {
+    let d = declared(&s, &file).await?;
+    let schema = d.schema.ok_or("This script declares no settings")?;
+    let cfg = s.host.cfg.read().unwrap();
+    Ok(settings::apply_update(&schema, cfg.settings.get(&file), &values).1)
+}
+
+/// Save edits (key → value, `null` = back to the default; other stored keys
+/// are kept). If only live settings (`on_change` / `live = true`) changed, the
+/// running script gets the new values in place; otherwise it reloads, debounced.
+#[tauri::command]
+pub async fn scripts_set_settings(
+    s: tauri::State<'_, Scripts>,
+    file: String,
+    values: serde_json::Map<String, serde_json::Value>,
+) -> Result<View, String> {
+    let d = declared(&s, &file).await?;
+    let schema = d.schema.clone().ok_or("This script's settings aren't known (it declares none, or failed before declaring them)")?;
+    let (out, check, changed) = {
+        let cfg = s.host.cfg.read().unwrap();
+        let before = cfg.settings.get(&file);
+        let (out, check) = settings::apply_update(&schema, before, &values);
+        let changed = settings::changed(&schema, before, Some(&out));
+        (out, check, changed)
+    };
+    if !check.ok() {
+        return Err(check.message());
+    }
+    s.host.set_cfg(|c| {
+        if out.is_empty() {
+            c.settings.remove(&file);
+        } else {
+            c.settings.insert(file.clone(), out);
+        }
+    });
+    let all_live = changed.iter().all(|(k, _)| schema.get(k).is_some_and(|d| d.live));
+    if !all_live {
+        s.manager.reload_after(&file, SETTINGS_RELOAD_DEBOUNCE);
+    } else {
+        for (key, value) in changed {
+            // Not running: nothing to update; it starts with the saved values.
+            if let Err(e) = s.manager.control(&file, Control::Set { key, value }) {
+                log::debug!("scripts: live setting for {file} not delivered: {e}");
+                break;
+            }
+        }
+    }
+    Ok(settings_view(&s, &file, &d))
+}
+
+/// Press a `button` setting of a running script (calls its `on_click`).
+#[tauri::command]
+pub async fn scripts_press(s: tauri::State<'_, Scripts>, file: String, key: String) -> Result<(), String> {
+    let d = declared(&s, &file).await?;
+    if !d.schema.is_some_and(|sc| sc.is_button(&key)) {
+        return Err(format!("{file} has no button {key:?}"));
+    }
+    s.manager.control(&file, Control::Press(key))
 }

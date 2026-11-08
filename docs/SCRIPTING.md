@@ -24,10 +24,11 @@ compound assignment (`n += 1`), `continue` in loops, string interpolation
 
 Manage scripts in the desktop app's **Scripts** tab: switch each script on or
 off, see whether it's running, its last error and a live log, open the folder,
-reload, or edit a script in place.
+reload, edit a script in place, or change its [settings](#settings).
 
 - **New scripts are off** until you switch them on (also ones you drop into the
-  folder by hand).
+  folder by hand). The switch is saved in `config.json`, so a script you
+  switched on starts by itself every time NemuriXR starts.
 - A running script **reloads when its file changes** (state is reset).
 - A script that **fails to compile** shows the error and is retried when the
   file changes (or on Reload).
@@ -99,6 +100,7 @@ values are `nil`.
 | `log(x)` | | A line in the Scripts tab's log (any value, converted with `tostring`). `print(...)` works too (arguments separated by tabs); `debug(...)` logs at detail level. |
 | `now()` | number | Wall-clock milliseconds since the Unix epoch. |
 | `state` | table | A per-script table for keeping things between events (reset on reload). Globals and top-level locals last as long too — `state` is just a handy place. |
+| `settings(list)` | table | Declare the script's settings and get their values (read-only) — see [Settings](#settings). Top level only, once. |
 | `sleep_phase()` | string | `"awake"`, `"prepare"` or `"sleep"`. |
 | `me()` | table | `{ id, name, signed_in }` — you, from the VRChat log (else NemuriXR's VRChat sign-in); `signed_in` = NemuriXR is signed in to the VRChat API. |
 | `players()` | table | Everyone in the current instance (including you), as a list: `{ name, user_id, is_local }` each. |
@@ -147,6 +149,161 @@ param_script({
 })
 ```
 
+## Settings
+
+Instead of constants at the top of a script, declare **settings**: the
+Scripts tab then shows a *Settings* panel for the script, and whoever uses it
+changes values there instead of editing code.
+
+```lua
+-- settings-demo.lua
+local cfg = settings {
+    { key = "mode", type = "choice", label = "React when", options = { "always", "asleep" }, default = "always" },
+    { key = "grace_ms", type = "number", label = "World change grace (ms)",
+      min = 0, max = 60000, step = 100, integer = true, default = 5000 },
+    { key = "greeting", type = "string", label = "Chatbox greeting", max_length = 64, default = "" },
+    { key = "react", type = "bool", label = "Run the reset list", default = true },
+    { key = "reset", type = "lines", label = "Reset list", group = "Lists",
+      help = "param_script lines", default = { "#ResetPulse=true", "Stage=0" } },
+    { key = "skip", type = "list", label = "Never react to", group = "Lists",
+      help = "Display names, one per line", default = {} },
+}
+
+local skip = {}
+for _, name in ipairs(cfg.skip) do
+    skip[name] = true
+end
+local last_world = now()
+
+on("world_changed", function()
+    last_world = now()
+end)
+
+on("player_joined", function(p)
+    if p.is_local or skip[p.name] or now() - last_world <= cfg.grace_ms then
+        return
+    end
+    if cfg.mode == "asleep" and sleep_phase() ~= "sleep" then
+        return
+    end
+    if cfg.greeting ~= "" then
+        chatbox(`{cfg.greeting} {p.name}`)
+    end
+    if cfg.react then
+        param_script(cfg.reset)
+    end
+end)
+```
+
+`settings { … }` takes a **list of entries** and returns a table of the
+values, by key. Call it **once, at the top level** of the script (calling it
+again, or from a handler or timer, is an error). Entries are shown in the
+order you list them. (You can also pass a table keyed by setting key —
+`settings { grace_ms = { type = "number" }, … }` — but Lua tables don't keep
+their order, so those are shown sorted by key.)
+
+Every entry has a `key` (letters, digits and `_`, not starting with a digit),
+a `type`, and optionally a `label` (defaults to the key), `help` (shown under
+the label), `group` (a heading shown above the first of a run of entries with
+the same group) and a `default`:
+
+| `type` | Value | Extra fields | Default if left out |
+|---|---|---|---|
+| `bool` | `true` / `false` | | `false` |
+| `number` | a number | `min`, `max`, `step` (the input's increment; not enforced), `integer = true` (whole numbers only) | 0 (or `min` / `max` if 0 is outside them) |
+| `string` | one line of text | `max_length` (characters; default 256, at most 4096) | `""` |
+| `choice` | one of `options` | `options = { "a", "b", … }` (1–64) | the first option |
+| `list` | a list of strings (one per line in the Scripts tab) | | `{}` |
+| `lines` | a `param_script` list (one line per line; the Scripts tab marks each line `param_script` would skip, with the same parser) — pass it straight to `param_script` | | `{}` |
+| `button` | none — a button in the Settings panel ([below](#buttons-and-live-settings)) | `on_click = function(cfg) … end` (required); no `default` | |
+
+A misspelled or unknown field, a default that doesn't fit its type, a
+duplicate key or too many settings stop the script with an error naming the
+setting.
+
+**Values.** The returned table holds, for each setting, the stored value if
+it's valid for the declared type, else the default. A stored value that isn't
+valid (out of range, not one of the options, the wrong type — say after you
+changed the script) is ignored with a warning in the script's log and in the
+Settings panel. The table and the lists in it are **read-only**; reading a key
+that isn't declared is an error (so a typo doesn't quietly give `nil`).
+
+**Changing settings.** The Settings panel checks values as you type (ranges,
+lengths, options, and `param_script` lines), has a *Default* button per
+setting (the setting then follows the script's default) and a *Save* button.
+Saving **reloads the script** (shortly after the last save), so its top level
+runs again with the new values and its `state` starts over — there's no
+"settings changed" event to handle (unless you want one: see
+[live settings](#buttons-and-live-settings)). A switched-off script's settings can be
+edited too: to read them, NemuriXR runs its top level once as a **dry run**,
+with no access to anything outside the sandbox (sends, the chatbox and commands
+do nothing, lookups find nothing; nothing is logged). If the script stops with
+an error before it calls `settings`, the panel shows the error and the stored
+values, read-only.
+
+**Storage.** Values are kept in NemuriXR's `config.json`, under the
+`scripting` section, by script file name and then setting key:
+
+```json
+"scripting": {
+  "settings": {
+    "settings-demo.lua": { "grace_ms": 2000, "skip": ["Bot"], "reset": ["#ResetPulse=true"] }
+  }
+}
+```
+
+Only settings you changed are stored. A stored key the script doesn't declare
+(any more) is **kept** — so a setting you remove from a script for a while
+isn't lost — but it isn't passed to the script; the panel lists such keys.
+Like the rest of the scripting section, settings can only be changed from the
+desktop app: the in-headset overlay can't change them.
+
+### Buttons and live settings
+
+A `button` entry shows a button in the Settings panel; pressing it calls its
+`on_click` in the **running** script (the button is greyed out while the
+script is off). Any other setting can be made **live** with
+`on_change = function(new, old, cfg) … end` (or just `live = true`): changing
+it doesn't reload the script. The panel saves a live field **as you type**
+(after a short pause, if the value is valid), the script's settings table gets
+the new value in place, and `on_change` is called. Its `state`, timers and
+roster are kept. Live fields are marked *live* in the panel. (If a save
+changes any setting that isn't live, the script reloads as usual.)
+
+`on_click` and `on_change` run like any other handler — one at a time, with
+the same limits, and an error counts towards switching the script off. Both
+get the settings table (`cfg`) as their last argument: in
+`local cfg = settings { … }` the name `cfg` isn't visible inside the entries
+yet, so use the argument, or call a function defined further down:
+
+```lua
+local greet -- defined below
+
+local cfg = settings {
+    { key = "who", type = "string", label = "Test name", default = "Test player", live = true },
+    { key = "rate", type = "number", min = 1, max = 10, default = 3,
+      on_change = function(new, old) log(`rate: {old} -> {new}`) end },
+    { key = "test", type = "button", label = "Say hello", help = "Posts to the chatbox",
+      on_click = function(cfg) greet(cfg.who) end },
+}
+
+function greet(name) -- assigns the local declared above
+    chatbox("Hello " .. name)
+end
+```
+
+Pressing a button first saves any live field you're still typing in, so
+`on_click` sees it. Buttons store nothing; a live value is stored like any
+other setting (and is what the script starts with next time).
+
+| Limit | Value |
+|---|---|
+| Settings per script | 64 |
+| Key · label · group · help | 64 · 128 · 64 · 1024 characters |
+| `choice` options | 64, each up to 128 characters |
+| `list` items / `lines` lines | 1000, each up to 256 characters, no line breaks |
+| Stored settings per script | 64 KiB (as JSON) |
+
 ## Sandbox and limits
 
 Scripts can't read or write files, open network connections, start processes,
@@ -188,7 +345,8 @@ Where scripts can affect things:
   tab (VRChat, discovered over OSCQuery).
 - **Commands** — only the named ones you defined, and only from the desktop app:
   the in-headset overlay can't change any scripting setting (scripts, commands,
-  OSC input), and the desktop's general settings save doesn't touch them either.
+  OSC input, script settings), and the desktop's general settings save doesn't
+  touch them either.
 - **VRChat API** — read-only (favourites, your status), rate-limited, through
   the existing signed-in client; the session cookie stays in the keyring and
   backend.
@@ -290,7 +448,8 @@ end)
 ```
 
 A fuller version of this pattern (leaves, favourites, sleep gating, `#`
-restores, cancellation) is exercised by the tests in
+restores, cancellation, with its knobs as [settings](#settings)) is
+`crates/scripting/tests/fixtures/guard.lua`, exercised by the tests in
 `crates/scripting/tests/fixture_guard.rs`.
 
 ## Development
@@ -301,5 +460,8 @@ restores, cancellation) is exercised by the tests in
   `desktop/src-tauri/src/script_host.rs` (host API), `osc_input.rs` (OSC input
   + OSCQuery) and `script_vrchat.rs` (favourites / status reads).
 - Config: the `scripting` section of `config.json` — `enabled` (master switch),
-  `scripts` (file → on/off), `commands` (`[{ name, command }]`) and
-  `osc_input` (`{ advertise, port }`).
+  `scripts` (file → on/off), `commands` (`[{ name, command }]`),
+  `osc_input` (`{ advertise, port }`) and `settings` (file → key → value; see
+  [Settings](#settings)). Settings: `crates/scripting/src/settings.rs` (schema,
+  validation, the Settings panel's view), tests in
+  `crates/scripting/tests/settings.rs`.

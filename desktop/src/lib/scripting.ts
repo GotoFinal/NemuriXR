@@ -62,6 +62,71 @@ export const scriptsOpenFolder = () => invoke("scripts_open_folder");
 export const scriptsRead = (file: string) => invoke<string>("scripts_read", { file });
 export const scriptsWrite = (file: string, text: string) => invoke("scripts_write", { file, text });
 
+// ---- per-script settings (crates/scripting/src/settings.rs) ----
+
+export type SettingType = "bool" | "number" | "string" | "choice" | "list" | "lines" | "button";
+export type SettingValue = boolean | number | string | string[];
+
+/** One setting a script declared with `settings { … }`. */
+export interface SettingDef {
+  key: string;
+  label: string;
+  help: string | null;
+  group: string | null;
+  type: SettingType;
+  /** null for a button. */
+  default: SettingValue;
+  /** Changes reach the running script in place (no reload); always true for a button. */
+  live: boolean;
+  // number
+  min?: number | null;
+  max?: number | null;
+  step?: number | null;
+  integer?: boolean;
+  // string
+  max_length?: number;
+  // choice
+  options?: string[];
+}
+
+/** A `lines` entry param_script would skip (index into the list). */
+export interface LineHint {
+  index: number;
+  error: string;
+}
+
+export interface SettingsView {
+  file: string;
+  /** null: no settings declared, or the script failed before declaring (see error). */
+  schema: SettingDef[] | null;
+  error: string | null;
+  /** As stored in the config (including keys the script doesn't declare). */
+  stored: Record<string, unknown>;
+  /** What the script gets. */
+  values: Record<string, SettingValue>;
+  /** key → why its stored value isn't used (the default is). */
+  warnings: Record<string, string>;
+  line_hints: Record<string, LineHint[]>;
+  unknown: string[];
+}
+
+export interface SettingsCheck {
+  /** key → problem ("" = the settings as a whole). */
+  errors: Record<string, string>;
+  line_hints: Record<string, LineHint[]>;
+}
+
+/** Edits: key → new value, null = back to the default. */
+export type SettingsUpdate = Record<string, SettingValue | null>;
+
+export const scriptsSettings = (file: string) => invoke<SettingsView>("scripts_settings", { file });
+export const scriptsCheckSettings = (file: string, values: SettingsUpdate) =>
+  invoke<SettingsCheck>("scripts_check_settings", { file, values });
+export const scriptsSetSettings = (file: string, values: SettingsUpdate) =>
+  invoke<SettingsView>("scripts_set_settings", { file, values });
+/** Press a `button` setting of a running script. */
+export const scriptsPress = (file: string, key: string) => invoke("scripts_press", { file, key });
+
 /** Same rule as the backend: letters, digits, - _ . ending in .lua or .luau, no leading dot. */
 export function validScriptName(name: string): boolean {
   return /^[A-Za-z0-9_\-][A-Za-z0-9_.\-]*\.luau?$/.test(name) && name.length <= 64;

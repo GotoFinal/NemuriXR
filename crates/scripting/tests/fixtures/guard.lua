@@ -2,11 +2,33 @@
 -- presence-reacting script needs — roster tracking with joins / leaves /
 -- rejoins, a grace period after world changes, a debounced run that a newer
 -- event or a world change cancels, favourites, sleep gating and `#` restores.
+-- Its knobs are settings (edited in the Scripts tab).
 
-local GRACE_MS = 5000
-local ENABLE_PARAM = "GuardOn"
-local RESET = { "#Pulse=true", "#Shown=false", "@sleep 150", "Stage=0" }
-local QUIET = { "Shown=false", "Stage=0" }
+local cfg = settings {
+    { key = "grace_ms", type = "number", label = "World change grace (ms)", integer = true,
+      min = 0, max = 60000, step = 100, default = 5000,
+      help = "Ignore joins and leaves this soon after a world change." },
+    { key = "enable_param", type = "string", label = "Enable parameter", max_length = 64, default = "GuardOn",
+      help = "Avatar parameter that switches the reset on (missing = on; empty = always on)." },
+    { key = "quiet_when", type = "choice", label = "Quiet list when", options = { "asleep", "never" }, default = "asleep" },
+    { key = "reset", type = "lines", label = "Reset list", group = "Lists", help = "param_script lines",
+      default = { "#Pulse=true", "#Shown=false", "@sleep 150", "Stage=0" } },
+    { key = "quiet", type = "lines", label = "Quiet list", group = "Lists", default = { "Shown=false", "Stage=0" } },
+    { key = "ignore", type = "list", label = "Never react to", group = "Lists",
+      help = "Display names", default = {} },
+    { key = "verbose", type = "bool", label = "Log details", default = true },
+}
+
+local ignored = {}
+for _, name in ipairs(cfg.ignore) do
+    ignored[name] = true
+end
+
+local function note(msg)
+    if cfg.verbose then
+        log(msg)
+    end
+end
 
 state.users = {}
 state.last_left = ""
@@ -36,21 +58,21 @@ local function truthy(v)
 end
 
 local function guard()
-    if now() - state.last_world <= GRACE_MS then
-        log("guard: too soon after a world change")
+    if now() - state.last_world <= cfg.grace_ms then
+        note("guard: too soon after a world change")
         return
     end
-    if truthy(osc_get(ENABLE_PARAM, true)) then
-        param_script(RESET)
+    if cfg.enable_param == "" or truthy(osc_get(cfg.enable_param, true)) then
+        param_script(cfg.reset)
     end
-    if sleep_phase() == "sleep" and next(state.users) ~= nil and not friend_here() then
-        log("guard: asleep without a friend; quiet list")
-        param_script(QUIET)
+    if cfg.quiet_when == "asleep" and sleep_phase() == "sleep" and next(state.users) ~= nil and not friend_here() then
+        note("guard: asleep without a friend; quiet list")
+        param_script(cfg.quiet)
     end
 end
 
 local function schedule(why)
-    log("guard: " .. why)
+    note("guard: " .. why)
     debounce("guard", 0, guard)
 end
 
@@ -61,7 +83,7 @@ on("world_changed", function(w)
 end)
 
 on("player_joined", function(p)
-    if p.is_local then
+    if p.is_local or ignored[p.name] then
         return
     end
     local k = key_of(p)
@@ -70,7 +92,7 @@ on("player_joined", function(p)
     end
     state.users[k] = true
     if state.last_left == k then
-        log(p.name .. " rejoined; skipped")
+        note(p.name .. " rejoined; skipped")
         return
     end
     schedule(p.name .. " joined")

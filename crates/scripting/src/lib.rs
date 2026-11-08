@@ -12,6 +12,8 @@
 //! - `runtime` — one script: the sandboxed Lua state, handler dispatch,
 //!   timers, debounce/cancellation, limits.
 //! - [`param_script`] — the `name=value` / `#name` / `@sleep` parameter lists.
+//! - [`settings`] — per-script settings (`settings { … }`): schema, validation,
+//!   the values a script gets and the Scripts tab's view.
 //! - [`params`], [`oscquery`], [`chatbox`] — helpers the desktop host uses for
 //!   OSC input, OSCQuery and the chatbox.
 
@@ -24,13 +26,14 @@ pub mod oscquery;
 pub mod param_script;
 pub mod params;
 mod runtime;
+pub mod settings;
 pub mod value;
 
 pub use events::{Event, EventKind, Stamped};
 pub use host::{Me, MyStatus, Player, ScriptHost};
 pub use log_buffer::{LogBuffer, LogLine};
 pub use manager::{ScriptInfo, ScriptManager, ScriptStatus};
-pub use runtime::{Limits, Outcome, ScriptRunner};
+pub use runtime::{Control, Limits, Outcome, ScriptRunner};
 pub use value::{OscValue, ParamType};
 
 /// Why a handler stopped early (never a script bug).
