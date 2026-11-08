@@ -602,11 +602,7 @@ async fn install_beyond_rule() -> Result<(), String> {
 /// cache shared with the join-notifications filter. Empty on logout/rate-limit
 /// (the cache is left untouched then).
 fn fetch_and_cache_friends(engine: &Shared, api: &SharedApi) -> Vec<Friend> {
-    let req = api.lock().unwrap().friends_request();
-    let list = match req {
-        Some((client, cookie)) => vrchat_api::fetch_friends(&client, &cookie),
-        None => Vec::new(),
-    };
+    let list = vrchat_api::fetch_friends(api).unwrap_or_default();
     if !list.is_empty() {
         engine.lock().unwrap().set_friends(Some(list.clone()));
     }

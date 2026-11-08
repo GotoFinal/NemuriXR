@@ -75,6 +75,17 @@ impl RateLimiter {
         v.len() < cap
     }
 
+    /// Allow a call of `key` (per-minute `cap`) counted only against its own
+    /// bucket — for paged reads that shouldn't eat the global action budget.
+    fn allow_own(&mut self, key: &'static str, cap: usize) -> bool {
+        let now = Instant::now();
+        if !self.under(key, now, cap) {
+            return false;
+        }
+        self.hits.get_mut(key).unwrap().push(now);
+        true
+    }
+
     /// Allow a call of `key` (per-minute `cap`) if both it and the global cap
     /// (15/min) have room; records the call when allowed.
     fn allow(&mut self, key: &'static str, cap: usize) -> bool {
@@ -261,15 +272,23 @@ impl Api {
         }
     }
 
-    /// Grab the bits needed to fetch friends so the (multi-page) network calls
-    /// can run WITHOUT holding the Api lock — otherwise the 1 s status poll stalls
-    /// behind the whole fetch. Returns None if logged out / rate-limited.
-    pub fn friends_request(&mut self) -> Option<(Client, String)> {
-        self.auth_cookie.as_ref()?;
-        if !self.limiter.allow("friends", 15) {
-            return None;
+    /// Start a friends-list fetch (counted once against the global cap).
+    /// False if logged out / rate-limited.
+    fn begin_friends_fetch(&mut self) -> bool {
+        self.auth_cookie.is_some() && self.limiter.allow("friends", 15)
+    }
+
+    /// Gate ONE page of a friends fetch. Hands out the client + cookie so the
+    /// network call itself runs WITHOUT holding the Api lock (otherwise the 1 s
+    /// status poll stalls behind it).
+    fn friends_page(&mut self) -> PageGate {
+        if self.auth_cookie.is_none() {
+            return PageGate::Stop; // signed out mid-fetch
         }
-        Some((self.client.clone(), self.cookie_header()))
+        if !self.limiter.allow_own("friends_page", FRIENDS_PAGES_PER_MIN) {
+            return PageGate::Wait;
+        }
+        PageGate::Go(self.client.clone(), self.cookie_header())
     }
 
     pub fn login_status(&self) -> LoginStatus {
@@ -466,18 +485,72 @@ fn parse_messages(v: Value) -> Vec<InviteMessage> {
     out
 }
 
+const FRIENDS_PAGE_SIZE: usize = 100; // VRChat's max `n`
+/// Pages per bucket (online / offline) before we stop: 50 × 100 = 5000 friends.
+const FRIENDS_MAX_PAGES: usize = 50;
+/// Pause between page requests, so a big list isn't fetched in a tight burst.
+const FRIENDS_PAGE_DELAY: Duration = Duration::from_millis(750);
+/// Each page counts against its own per-minute limiter bucket.
+const FRIENDS_PAGES_PER_MIN: usize = 30;
+/// Give up waiting for a page slot after this long.
+const FRIENDS_PAGE_WAIT_MAX: Duration = Duration::from_secs(120);
+
+enum PageGate {
+    Go(Client, String),
+    Wait,
+    Stop,
+}
+
+/// Wait (politely) for permission to fetch the next page.
+fn next_page_slot(api: &SharedApi) -> Option<(Client, String)> {
+    let deadline = Instant::now() + FRIENDS_PAGE_WAIT_MAX;
+    loop {
+        match api.lock().unwrap().friends_page() {
+            PageGate::Go(client, cookie) => return Some((client, cookie)),
+            PageGate::Stop => return None,
+            PageGate::Wait if Instant::now() >= deadline => {
+                log::warn!("VRChat: friends fetch rate-limited for too long; stopping early");
+                return None;
+            }
+            PageGate::Wait => std::thread::sleep(Duration::from_secs(2)),
+        }
+    }
+}
+
 /// Fetch the full friends list — every page of both the online and offline
-/// buckets (VRChat caps each page at n=100). Runs lock-free with a pre-grabbed
-/// client + cookie (see `Api::friends_request`).
-pub fn fetch_friends(client: &Client, cookie: &str) -> Vec<Friend> {
+/// buckets (VRChat caps each page at n=100), paced and rate-limited per page,
+/// up to `FRIENDS_MAX_PAGES` per bucket. The Api lock is only held briefly per
+/// page, never across a network call. `None` if the fetch couldn't start
+/// (signed out / rate-limited); otherwise whatever was fetched.
+pub fn fetch_friends(api: &SharedApi) -> Option<Vec<Friend>> {
+    if !api.lock().unwrap().begin_friends_fetch() {
+        return None;
+    }
     let mut out: Vec<Friend> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for offline in [false, true] {
-        let mut offset = 0;
-        loop {
-            let url = format!("{API}/auth/user/friends?n=100&offset={offset}&offline={offline}");
-            let Ok(resp) = client.get(url).header("Cookie", cookie).send() else { break };
-            let Ok(arr) = resp.json::<Vec<Value>>() else { break };
+    let mut first = true;
+    'buckets: for offline in [false, true] {
+        for page in 0..FRIENDS_MAX_PAGES {
+            if !first {
+                std::thread::sleep(FRIENDS_PAGE_DELAY);
+            }
+            first = false;
+            let Some((client, cookie)) = next_page_slot(api) else { break 'buckets };
+            let offset = page * FRIENDS_PAGE_SIZE;
+            let url = format!("{API}/auth/user/friends?n={FRIENDS_PAGE_SIZE}&offset={offset}&offline={offline}");
+            let resp = match client.get(url).header("Cookie", cookie).send() {
+                Ok(r) => r,
+                Err(e) => {
+                    log::warn!("VRChat: friends page failed: {e}");
+                    break 'buckets;
+                }
+            };
+            if !resp.status().is_success() {
+                // 401 (session gone), 429 (slow down), …: don't keep hammering.
+                log::warn!("VRChat: friends page returned {}; stopping", resp.status());
+                break 'buckets;
+            }
+            let Ok(arr) = resp.json::<Vec<Value>>() else { break 'buckets };
             let n = arr.len();
             for f in arr {
                 if let (Some(id), Some(name)) =
@@ -488,17 +561,16 @@ pub fn fetch_friends(client: &Client, cookie: &str) -> Vec<Friend> {
                     }
                 }
             }
-            if n < 100 {
-                break; // last page
+            if n < FRIENDS_PAGE_SIZE {
+                continue 'buckets; // last page of this bucket
             }
-            offset += 100;
-            if offset >= 5000 {
-                break; // safety cap
+            if page + 1 == FRIENDS_MAX_PAGES {
+                log::warn!("VRChat: friends list hit the {FRIENDS_MAX_PAGES}-page cap; the rest is skipped");
             }
         }
     }
     out.sort_by(|a, b| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()));
-    out
+    Some(out)
 }
 
 // Wrap keyring so a missing/locked Secret Service degrades gracefully (the

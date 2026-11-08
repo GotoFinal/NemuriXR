@@ -5,7 +5,7 @@
 // player count come from the log watcher. The only API calls are the actions
 // themselves (invite, hide notification, set status), each rate-limited.
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tungstenite::client::IntoClientRequest;
@@ -18,7 +18,14 @@ use nemurixr_core::config::{ListMode, VrcStatus};
 use crate::vrchat_api::SharedApi;
 use crate::Engine;
 
-const UA: &str = "NemuriXR/0.1.0 (https://github.com/eidenz/nemurixr)";
+const UA: &str = concat!("NemuriXR/", env!("CARGO_PKG_VERSION"), " (https://github.com/eidenz/nemurixr)");
+
+/// Pipeline reconnect backoff: starts here, doubles per failed attempt…
+const RECONNECT_MIN: Duration = Duration::from_secs(5);
+/// …up to this cap.
+const RECONNECT_MAX: Duration = Duration::from_secs(5 * 60);
+/// A connection that stayed up this long counts as healthy (resets the backoff).
+const HEALTHY_AFTER: Duration = Duration::from_secs(60);
 
 pub fn spawn(engine: Arc<Mutex<Engine>>, api: SharedApi) {
     spawn_pipeline(engine.clone(), api.clone());
@@ -41,9 +48,7 @@ fn spawn_friends_refresh(engine: Arc<Mutex<Engine>>, api: SharedApi) {
                     engine.lock().unwrap().set_friends(None);
                 }
             } else if last_fetch.is_none_or(|t| t.elapsed() > Duration::from_secs(6 * 60 * 60)) {
-                let req = api.lock().unwrap().friends_request();
-                if let Some((client, cookie)) = req {
-                    let list = crate::vrchat_api::fetch_friends(&client, &cookie);
+                if let Some(list) = crate::vrchat_api::fetch_friends(&api) {
                     engine.lock().unwrap().set_friends(Some(list));
                     last_fetch = Some(std::time::Instant::now());
                 }
@@ -55,44 +60,90 @@ fn spawn_friends_refresh(engine: Arc<Mutex<Engine>>, api: SharedApi) {
 
 // ---- pipeline websocket → auto-accept --------------------------------------
 
+/// Next reconnect delay: double, capped at `RECONNECT_MAX`.
+fn next_backoff(d: Duration) -> Duration {
+    (d * 2).min(RECONNECT_MAX)
+}
+
+/// The pipeline reports a bad/expired session as `{"err": "..."}`.
+fn pipeline_auth_error(text: &str) -> bool {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v.get("err").and_then(Value::as_str).map(str::to_lowercase))
+        .is_some_and(|e| e.contains("auth") || e.contains("session"))
+}
+
 fn spawn_pipeline(engine: Arc<Mutex<Engine>>, api: SharedApi) {
-    std::thread::spawn(move || loop {
-        let Some(token) = api.lock().unwrap().auth_token() else {
-            // Not logged in yet; wait and re-check.
-            std::thread::sleep(Duration::from_secs(10));
-            continue;
-        };
-        let url = format!("wss://pipeline.vrchat.cloud/?authToken={token}");
-        let req = match url.as_str().into_client_request() {
-            Ok(mut r) => {
-                r.headers_mut().insert(USER_AGENT, HeaderValue::from_static(UA));
-                r
-            }
-            Err(e) => {
-                log::warn!("VRChat pipeline bad request: {e}");
+    std::thread::spawn(move || {
+        let mut backoff = RECONNECT_MIN;
+        // The session token the pipeline rejected: don't retry it — wait until
+        // the user signs in again (a new token) instead.
+        let mut rejected: Option<String> = None;
+        loop {
+            let Some(token) = api.lock().unwrap().auth_token() else {
+                // Not logged in yet; wait and re-check.
+                rejected = None;
                 std::thread::sleep(Duration::from_secs(10));
                 continue;
+            };
+            if rejected.as_deref() == Some(token.as_str()) {
+                std::thread::sleep(Duration::from_secs(30));
+                continue;
             }
-        };
-        match tungstenite::connect(req) {
-            Ok((mut socket, _)) => {
-                log::info!("VRChat pipeline connected");
-                loop {
-                    match socket.read() {
-                        Ok(Message::Text(txt)) => handle_message(txt.as_str(), &engine, &api),
-                        Ok(Message::Close(_)) => break,
-                        Ok(_) => {} // ping/pong/binary — tungstenite auto-pongs
-                        Err(e) => {
-                            log::debug!("VRChat pipeline read ended: {e}");
-                            break;
+            let url = format!("wss://pipeline.vrchat.cloud/?authToken={token}");
+            let req = match url.as_str().into_client_request() {
+                Ok(mut r) => {
+                    r.headers_mut().insert(USER_AGENT, HeaderValue::from_static(UA));
+                    r
+                }
+                Err(e) => {
+                    log::warn!("VRChat pipeline bad request: {e}");
+                    std::thread::sleep(backoff);
+                    backoff = next_backoff(backoff);
+                    continue;
+                }
+            };
+            let mut auth_failed = false;
+            match tungstenite::connect(req) {
+                Ok((mut socket, _)) => {
+                    log::info!("VRChat pipeline connected");
+                    let connected_at = Instant::now();
+                    loop {
+                        match socket.read() {
+                            Ok(Message::Text(txt)) => {
+                                if pipeline_auth_error(txt.as_str()) {
+                                    auth_failed = true;
+                                    break;
+                                }
+                                handle_message(txt.as_str(), &engine, &api);
+                            }
+                            Ok(Message::Close(_)) => break,
+                            Ok(_) => {} // ping/pong/binary — tungstenite auto-pongs
+                            Err(e) => {
+                                log::debug!("VRChat pipeline read ended: {e}");
+                                break;
+                            }
                         }
                     }
+                    if connected_at.elapsed() >= HEALTHY_AFTER {
+                        backoff = RECONNECT_MIN;
+                    }
+                    if !auth_failed {
+                        log::info!("VRChat pipeline disconnected; reconnecting in {}s", backoff.as_secs());
+                    }
                 }
-                log::info!("VRChat pipeline disconnected; will reconnect");
+                Err(tungstenite::Error::Http(resp)) if matches!(resp.status().as_u16(), 401 | 403) => auth_failed = true,
+                Err(e) => log::warn!("VRChat pipeline connect failed: {e}; retrying in {}s", backoff.as_secs()),
             }
-            Err(e) => log::warn!("VRChat pipeline connect failed: {e}"),
+            if auth_failed {
+                log::warn!("VRChat pipeline: session rejected; not reconnecting until you sign in again");
+                rejected = Some(token);
+                backoff = RECONNECT_MIN;
+                continue;
+            }
+            std::thread::sleep(backoff);
+            backoff = next_backoff(backoff);
         }
-        std::thread::sleep(Duration::from_secs(5));
     });
 }
 
@@ -241,5 +292,35 @@ fn vrc_status_str(s: VrcStatus) -> &'static str {
         VrcStatus::Active => "active",
         VrcStatus::AskMe => "ask me",
         VrcStatus::Busy => "busy",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_up_to_the_cap() {
+        let mut d = RECONNECT_MIN;
+        let mut seen = vec![d];
+        for _ in 0..10 {
+            d = next_backoff(d);
+            seen.push(d);
+        }
+        assert_eq!(seen[1], Duration::from_secs(10));
+        assert_eq!(*seen.last().unwrap(), RECONNECT_MAX);
+        assert!(seen.windows(2).all(|w| w[1] >= w[0]));
+    }
+
+    #[test]
+    fn recognises_pipeline_auth_errors() {
+        assert!(pipeline_auth_error(r#"{"err":"authToken doesn't correspond with an active session"}"#));
+        assert!(!pipeline_auth_error(r#"{"type":"notification","content":"{}"}"#));
+        assert!(!pipeline_auth_error("not json"));
+    }
+
+    #[test]
+    fn user_agent_tracks_the_crate_version() {
+        assert!(UA.starts_with(&format!("NemuriXR/{} ", env!("CARGO_PKG_VERSION"))));
     }
 }
