@@ -30,11 +30,10 @@ pub struct Config {
     /// Night profiles: named bundles of the social settings (who can join you,
     /// how your status follows the room, join sounds) to pick from at bedtime.
     pub profiles: Vec<NightProfile>,
-
-    // Never sent over the wire; defaults to the standard path when a config is
-    // deserialized (e.g. received over IPC) so `save()` always has a target.
-    #[serde(skip_serializing, default = "config_path")]
-    path: String,
+    // There is deliberately no stored file path: a path field that could be
+    // deserialized (e.g. from a config received over IPC or a hand-edited file)
+    // would let whoever supplies the JSON choose where `save()` writes. `save()`
+    // always writes to `config_path()`.
 }
 
 // ---- Sleep mode -----------------------------------------------------------
@@ -600,7 +599,6 @@ impl Default for Config {
             commands: CommandsConfig::default(),
             safety_net: SafetyNetConfig::default(),
             profiles: Vec::new(),
-            path: config_path(),
         }
     }
 }
@@ -618,25 +616,25 @@ pub fn config_path() -> String {
 impl Config {
     pub fn load() -> Self {
         let path = config_path();
-        let mut cfg = match fs::read_to_string(&path) {
+        match fs::read_to_string(&path) {
             Ok(txt) => serde_json::from_str::<Config>(&txt).unwrap_or_else(|e| {
                 log::warn!("config parse error ({e}); using defaults");
                 Config::default()
             }),
             Err(_) => Config::default(),
-        };
-        cfg.path = path;
-        cfg
+        }
     }
 
+    /// Write the config to `config_path()` (never anywhere else).
     pub fn save(&self) {
-        if let Some(dir) = Path::new(&self.path).parent() {
+        let path = config_path();
+        if let Some(dir) = Path::new(&path).parent() {
             let _ = fs::create_dir_all(dir);
         }
         match serde_json::to_string_pretty(self) {
-            Ok(txt) => match fs::write(&self.path, txt) {
-                Ok(()) => log::info!("wrote {}", self.path),
-                Err(e) => log::warn!("failed to write {}: {e}", self.path),
+            Ok(txt) => match fs::write(&path, txt) {
+                Ok(()) => log::info!("wrote {path}"),
+                Err(e) => log::warn!("failed to write {path}: {e}"),
             },
             Err(e) => log::warn!("serialise config: {e}"),
         }
@@ -685,5 +683,15 @@ mod tests {
         // Old config files (no `profiles`) still load.
         let old: Config = serde_json::from_str("{}").unwrap();
         assert!(old.profiles.is_empty());
+    }
+
+    #[test]
+    fn a_path_in_the_json_is_ignored() {
+        // Older builds had a hidden `path` field that deserialization accepted;
+        // it must not survive a round trip or influence where we save.
+        let cfg: Config = serde_json::from_str(r#"{"path":"/home/victim/.bashrc"}"#).unwrap();
+        let out = serde_json::to_string(&cfg).unwrap();
+        assert!(!out.contains("bashrc"));
+        assert!(!out.contains("\"path\""));
     }
 }
