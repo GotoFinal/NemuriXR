@@ -173,7 +173,7 @@ impl Engine {
         }
         if self.safety_net_muted_ingame {
             if let Some(t) = osc::resolve_target(&self.config.osc, self.osc_target) {
-                osc::voice_toggle(t);
+                safety_net::unmute_ingame(t);
             }
         }
         // Release feet if the safety net posed you (the continuous path unlocks

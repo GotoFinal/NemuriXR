@@ -14,6 +14,20 @@ pub fn run(engine: Arc<Mutex<Engine>>) {
     std::thread::spawn(move || orchestrate(&engine));
 }
 
+/// Undo the safety net's in-game mute on wake — again only when the current
+/// state is known (muted), since Voice is a toggle and you may have unmuted
+/// yourself in the meantime. Runs on its own thread (OSCQuery is slow-ish).
+pub fn unmute_ingame(target: std::net::SocketAddr) {
+    std::thread::spawn(move || match crate::oscquery::discover().and_then(crate::oscquery::mic_muted) {
+        Some(true) => {
+            crate::osc::voice_toggle(target);
+            log::info!("safety net: unmuted you in-game");
+        }
+        Some(false) => log::info!("safety net: already unmuted in-game"),
+        None => log::info!("safety net: in-game mute state unknown; leaving Voice alone"),
+    });
+}
+
 fn orchestrate(engine: &Arc<Mutex<Engine>>) {
     let (sn, osc_cfg, osc_target) = {
         let g = engine.lock().unwrap();
@@ -36,15 +50,21 @@ fn orchestrate(engine: &Arc<Mutex<Engine>>) {
     let need_query = sn.mute_ingame || (sn.pose && !sn.pose_override_existing);
     let http = if need_query { crate::oscquery::discover() } else { None };
 
-    // 2. Mute in-game (skip if already muted, so we don't toggle you on).
+    // 2. Mute in-game. VRChat's `/input/Voice` is a toggle, so pressing it
+    //    without knowing the current state could UNmute someone who's muted.
+    //    Only press it when OSCQuery says you're currently unmuted.
     if sn.mute_ingame {
-        let already_muted = http.and_then(crate::oscquery::mic_muted) == Some(true);
-        if !already_muted {
-            if let Some(t) = crate::osc::resolve_target(&osc_cfg, osc_target) {
-                crate::osc::voice_toggle(t);
-                engine.lock().unwrap().safety_net_muted_ingame = true;
-                acted = true;
+        match http.and_then(crate::oscquery::mic_muted) {
+            Some(false) => {
+                if let Some(t) = crate::osc::resolve_target(&osc_cfg, osc_target) {
+                    crate::osc::voice_toggle(t);
+                    engine.lock().unwrap().safety_net_muted_ingame = true;
+                    acted = true;
+                    log::info!("safety net: muted you in-game");
+                }
             }
+            Some(true) => log::info!("safety net: already muted in-game"),
+            None => log::info!("safety net: in-game mute state unknown (OSCQuery unavailable); not toggling Voice"),
         }
     }
 
