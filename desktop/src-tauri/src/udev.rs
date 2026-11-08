@@ -16,32 +16,46 @@ pub fn rule_text() -> String {
     format!("{RULE}\n")
 }
 
+/// Quote `s` as a single POSIX shell word ('…', with embedded quotes escaped).
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// The privileged script: writes the compile-time rule constant (passed inside
+/// the script itself, not via any file the user could modify), fixes its mode,
+/// then reloads + re-triggers udev. Nothing user-controlled is read as root.
+fn install_script() -> String {
+    let path = sh_quote(RULE_PATH);
+    format!(
+        "umask 022 && printf '%s\\n' {rule} > {path} && chmod 0644 {path} && udevadm control --reload-rules && udevadm trigger --subsystem-match=hidraw",
+        rule = sh_quote(RULE),
+    )
+}
+
 /// Install the rule via pkexec, then reload + trigger udev. Blocking (waits on
 /// the polkit dialog), so call it off the main thread.
 pub fn install() -> Result<(), String> {
-    // Stage the rule in a user-writable temp file, then have the privileged
-    // shell copy it into place (avoids quoting the rule through pkexec).
-    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-    let tmp = format!("{dir}/nemurixr-beyond.rules");
-    std::fs::write(&tmp, rule_text()).map_err(|e| format!("Couldn't stage the rule: {e}"))?;
-
-    let script = format!(
-        "install -m 0644 \"$1\" '{RULE_PATH}' && udevadm control --reload-rules && udevadm trigger --subsystem-match=hidraw"
-    );
-    let status = Command::new("pkexec")
-        .arg("/bin/sh")
-        .arg("-c")
-        .arg(&script)
-        .arg("nemurixr") // $0 inside the shell
-        .arg(&tmp) // $1
-        .status();
-    let _ = std::fs::remove_file(&tmp);
-
+    let status = Command::new("pkexec").arg("/bin/sh").arg("-c").arg(install_script()).status();
     match status {
         Ok(s) if s.success() => Ok(()),
         // pkexec: 126 = not authorized / dismissed, 127 = auth could not be obtained.
         Ok(s) if matches!(s.code(), Some(126) | Some(127)) => Err("Authorization was dismissed or denied".to_string()),
         Ok(_) => Err("Failed to install the rule".to_string()),
         Err(e) => Err(format!("Couldn't run pkexec (is polkit installed?): {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_embeds_the_rule_safely() {
+        let script = install_script();
+        assert!(script.contains(&format!("'{RULE}'")), "rule passed as one quoted word");
+        assert!(!RULE.contains('\''), "rule needs no quote escaping");
+        assert!(script.contains(RULE_PATH));
+        assert!(!script.contains("$1") && !script.contains("XDG_RUNTIME_DIR"));
+        assert_eq!(sh_quote("a'b"), r"'a'\''b'");
     }
 }
