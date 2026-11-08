@@ -809,11 +809,7 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => show_main(app),
-                    "quit" => {
-                        Engine::restore_performance_on_quit(&app.state::<Shared>());
-                        overlay_launcher::stop(&app.state::<OverlayChild>());
-                        app.exit(0);
-                    }
+                    "quit" => quit_app(app),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -822,6 +818,20 @@ pub fn run() {
                     }
                 })
                 .build(app)?;
+
+            // Being stopped by a signal (logout, systemd, Envision stopping its plugins,
+            // `kill`) shuts down like the tray's Quit: restore the awake performance
+            // settings and stop the overlay cleanly so it releases its input blocks.
+            #[cfg(unix)]
+            {
+                let handle = app.handle().clone();
+                if let Err(e) = term_signals::install(move |sig| {
+                    log::info!("received signal {sig}, quitting");
+                    quit_app(&handle);
+                }) {
+                    log::warn!("could not install signal handlers: {e}");
+                }
+            }
 
             // The window starts hidden; show it unless we start in the tray.
             if !app.state::<Shared>().lock().unwrap().start_minimized() {
@@ -838,14 +848,75 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.hide();
                 } else {
-                    Engine::restore_performance_on_quit(&app.state::<Shared>());
-                    overlay_launcher::stop(&app.state::<OverlayChild>());
-                    app.exit(0);
+                    quit_app(app);
                 }
             }
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+/// Full shutdown, shared by the tray's Quit, closing the window without
+/// close-to-tray, and termination signals.
+fn quit_app(app: &tauri::AppHandle) {
+    Engine::restore_performance_on_quit(&app.state::<Shared>());
+    overlay_launcher::stop(&app.state::<OverlayChild>());
+    app.exit(0);
+}
+
+/// SIGTERM / SIGINT / SIGHUP → a callback on a helper thread. The handler only
+/// writes one byte to a pipe (async-signal-safe); the thread does the real work.
+#[cfg(unix)]
+mod term_signals {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static PIPE_W: AtomicI32 = AtomicI32::new(-1);
+
+    extern "C" fn on_signal(sig: libc::c_int) {
+        let fd = PIPE_W.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let b = sig as u8;
+            // Nothing useful to do on failure inside a signal handler.
+            let _ = unsafe { libc::write(fd, &b as *const u8 as *const libc::c_void, 1) };
+        }
+    }
+
+    /// Runs `on_term` once, with the signal number, after the first SIGTERM,
+    /// SIGINT or SIGHUP.
+    pub fn install(on_term: impl FnOnce(i32) + Send + 'static) -> std::io::Result<()> {
+        let mut fds = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        PIPE_W.store(fds[1], Ordering::Relaxed);
+
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+            sa.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            sa.sa_flags = libc::SA_RESTART;
+            unsafe { libc::sigemptyset(&mut sa.sa_mask) };
+            if unsafe { libc::sigaction(sig, &sa, std::ptr::null_mut()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+
+        let rfd = fds[0];
+        std::thread::Builder::new().name("term-signals".into()).spawn(move || {
+            let mut b = 0u8;
+            loop {
+                let n = unsafe { libc::read(rfd, &mut b as *mut u8 as *mut libc::c_void, 1) };
+                if n == 1 {
+                    break;
+                }
+                if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return;
+            }
+            on_term(b as i32);
+        })?;
+        Ok(())
+    }
 }
 
 fn show_main(app: &tauri::AppHandle) {
