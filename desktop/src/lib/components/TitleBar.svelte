@@ -27,7 +27,10 @@
     {#if app.version}<span class="ver">v{app.version}</span>{/if}
   </div>
 
-  <nav class="tabs">
+  <!-- Tauri only drags when the pressed element itself carries data-tauri-drag-region,
+       so the empty parts of the tab strip and the right side are drag regions too;
+       buttons inside them stay clickable. -->
+  <nav class="tabs" data-tauri-drag-region>
     {#each tabs as t (t.id)}
       <button class="tab state-layer" class:active={active === t.id} onclick={() => onChange(t.id)}>
         {t.label}
@@ -35,7 +38,7 @@
     {/each}
   </nav>
 
-  <div class="right">
+  <div class="right" data-tauri-drag-region>
     <ProfileBadge />
     <WindowControls />
   </div>
@@ -56,6 +59,10 @@
     gap: 9px;
     color: hsl(var(--primary));
     padding-right: 6px;
+  }
+  /* Let presses on the logo, name and version reach the .brand drag region. */
+  .brand > * {
+    pointer-events: none;
   }
   .name {
     font-size: 18px;
