@@ -452,6 +452,8 @@ fn run() -> Result<()> {
                     cfg.apply_profile(i);
                     input.pulse(&xr.session, it.hand_left.unwrap_or(false));
                 }
+                // The engine validates the values against its ranges.
+                MenuAction::SetQuick(values) => link.set_quick(values),
                 MenuAction::CapturePose => capture_at = Some(now + CALIB_DELAY),
                 MenuAction::ClearPoses => {
                     cfg.sleep.detection_poses.clear();

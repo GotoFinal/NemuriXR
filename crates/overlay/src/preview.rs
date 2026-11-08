@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use nemurixr_core::config::{NightProfile, ProfileIcon, SleepPose};
+use nemurixr_core::state::{ColorTempStatus, QuickState};
 use nemurixr_core::{Config, SleepPhase, State};
 
 use crate::layout::{ALARM_PX, BOTTOM_PX, COUNTDOWN_PX, MAIN_PX, RAIL_PX, TOAST_PX};
@@ -88,6 +89,19 @@ fn sample_state(phase: SleepPhase, in_world: bool) -> State {
         player_count: if in_world { 7 } else { 0 },
         vrchat_world: in_world.then(|| "Foliage Sleep — Rainy Cabin".to_string()),
         brightness_backend: Some("Bigscreen Beyond".to_string()),
+        quick: QuickState {
+            brightness: 80,
+            fan: 60,
+            levels_known: true,
+            color_temperature: 3200,
+            color_temperature_status: ColorTempStatus::Ready,
+            brightness_available: true,
+            brightness_min: 10,
+            brightness_max: 150,
+            fan_available: true,
+            fan_min: 40,
+            fan_forced: false,
+        },
         ..State::default()
     }
 }
@@ -166,6 +180,9 @@ pub fn run(dir: &Path) -> Result<()> {
         Case { name: "detection", page: Page::Detection, ..base },
         Case { name: "detection-no-poses", page: Page::Detection, poses: false, ..base },
         Case { name: "detection-capture", page: Page::Detection, capture: Some((3, 0.56)), ..base },
+        Case { name: "headset", page: Page::Headset, ..base },
+        Case { name: "headset-hover", page: Page::Headset, pointer: Some(egui::pos2(420.0, 250.0)), ..base },
+        Case { name: "headset-offline", page: Page::Headset, connected: false, ..base },
         Case { name: "about", page: Page::About, ..base },
     ];
     for c in cases {
@@ -196,6 +213,24 @@ pub fn run(dir: &Path) -> Result<()> {
             compose_dashboard(&rail, &main, &bottom).save(&path)?;
             println!("{}", path.display());
         }
+    }
+
+    // The Headset page in overdrive (fan held at 100 %) on a stock Monado.
+    {
+        let mut state = sample_state(SleepPhase::Sleep, true);
+        state.quick.brightness = 130;
+        state.quick.fan_forced = true;
+        state.quick.color_temperature = 6600;
+        state.quick.color_temperature_status = ColorTempStatus::Unsupported;
+        let mut cfg = sample_config();
+        let snap = Snapshot { phase: SleepPhase::Sleep, connected: true, clock: "02:41", hour: 2, state: &state, capture: None, fade_in: 0.0, alpha: 240 };
+        let mut st = UiState::new();
+        st.page = Page::Headset;
+        let mut changed = false;
+        let main = sh.shoot(MAIN_PX, None, |ctx| {
+            ui::build_main(ctx, &mut st, &snap, &mut cfg, &mut changed);
+        });
+        save("main-headset-overdrive-stock-monado", &main)?;
     }
 
     // Mid-summon: the fade must take the panel's shell with it, not just its

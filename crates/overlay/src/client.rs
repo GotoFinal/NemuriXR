@@ -2,12 +2,12 @@
 // Unix-socket connection, caches the latest config/state, and ships commands —
 // so the 90 Hz render loop never blocks on IPC. When the desktop app isn't
 // running it simply reports `connected = false` and retries.
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nemurixr_core::config::Sensitivity;
-use nemurixr_core::ipc::Client;
+use nemurixr_core::ipc::{Client, QuickSet};
 use nemurixr_core::{Config, SleepPhase, SleepPosition, SleepTrigger, State};
 
 /// The sleep-detection settings the overlay needs each frame.
@@ -29,6 +29,7 @@ enum Cmd {
     ApplyProfile(usize),
     SetSleepingPosition(SleepPosition),
     StopAlarm,
+    SetQuick(QuickSet),
 }
 
 struct LinkState {
@@ -84,6 +85,25 @@ impl EngineLink {
     pub fn stop_alarm(&self) {
         self.shared.lock().unwrap().state.alarm_active = false;
         let _ = self.tx.send(Cmd::StopAlarm);
+    }
+
+    /// Set brightness / fan / color temperature from the Headset page. Shown
+    /// locally at once; the engine validates and applies it (throttled).
+    pub fn set_quick(&self, values: QuickSet) {
+        {
+            let mut g = self.shared.lock().unwrap();
+            let q = &mut g.state.quick;
+            if let Some(b) = values.brightness {
+                q.brightness = b;
+            }
+            if let Some(f) = values.fan {
+                q.fan = f;
+            }
+            if let Some(k) = values.color_temperature {
+                q.color_temperature = k;
+            }
+        }
+        let _ = self.tx.send(Cmd::SetQuick(values));
     }
 
     pub fn detection(&self) -> Detection {
@@ -156,28 +176,75 @@ fn worker(shared: Arc<Mutex<LinkState>>, rx: Receiver<Cmd>) {
     }
 }
 
-/// Poll state + flush commands until the connection drops.
+/// Poll state + flush commands until the connection drops. Commands go out as
+/// soon as they're queued (a slider drag shouldn't wait for the next poll);
+/// queued quick-control changes are folded into one request.
 fn pump(c: &mut Client, shared: &Arc<Mutex<LinkState>>, rx: &Receiver<Cmd>) {
+    let mut next_poll = Instant::now();
+    let mut woke: Option<Cmd> = None;
     loop {
-        while let Ok(cmd) = rx.try_recv() {
-            let r = match cmd {
-                Cmd::SetPhase(p, t) => c.set_phase(p, t),
-                Cmd::SetConfig(cfg) => c.set_config(cfg),
-                Cmd::ApplyProfile(i) => c.apply_profile(i),
-                Cmd::SetSleepingPosition(pos) => c.set_sleeping_position(pos),
-                Cmd::StopAlarm => c.stop_alarm(),
-            };
-            if r.is_err() {
+        let mut quick: Option<QuickSet> = None;
+        for cmd in woke.take().into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+            if let Cmd::SetQuick(v) = cmd {
+                quick.get_or_insert_with(QuickSet::default).merge(v);
+                continue;
+            }
+            // Keep the order: anything queued before this goes first.
+            if let Some(v) = quick.take() {
+                if !send_quick(c, v) {
+                    return;
+                }
+            }
+            if !send_cmd(c, cmd) {
                 return;
             }
         }
-        match c.get_state() {
-            Ok(st) => shared.lock().unwrap().state = st,
-            Err(_) => return,
+        if let Some(v) = quick {
+            if !send_quick(c, v) {
+                return;
+            }
         }
-        if let Ok(cfg) = c.get_config() {
-            shared.lock().unwrap().config = cfg;
+        if Instant::now() >= next_poll {
+            match c.get_state() {
+                Ok(st) => shared.lock().unwrap().state = st,
+                Err(_) => return,
+            }
+            if let Ok(cfg) = c.get_config() {
+                shared.lock().unwrap().config = cfg;
+            }
+            next_poll = Instant::now() + Duration::from_millis(200);
         }
-        std::thread::sleep(Duration::from_millis(200));
+        // Sleep until the next poll, waking early for a command.
+        match rx.recv_timeout(next_poll.saturating_duration_since(Instant::now())) {
+            Ok(cmd) => woke = Some(cmd),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// Send one command; false when the connection broke.
+fn send_cmd(c: &mut Client, cmd: Cmd) -> bool {
+    let r = match cmd {
+        Cmd::SetPhase(p, t) => c.set_phase(p, t),
+        Cmd::SetConfig(cfg) => c.set_config(cfg),
+        Cmd::ApplyProfile(i) => c.apply_profile(i),
+        Cmd::SetSleepingPosition(pos) => c.set_sleeping_position(pos),
+        Cmd::StopAlarm => c.stop_alarm(),
+        Cmd::SetQuick(v) => return send_quick(c, v),
+    };
+    r.is_ok()
+}
+
+/// Send a quick-controls change. A refusal (out of range, no backend) is only
+/// logged — the link stays up; false only when the connection broke.
+fn send_quick(c: &mut Client, v: QuickSet) -> bool {
+    match c.set_quick(v) {
+        Ok(Ok(())) => true,
+        Ok(Err(message)) => {
+            log::warn!("quick controls refused: {message}");
+            true
+        }
+        Err(_) => false,
     }
 }

@@ -5,11 +5,15 @@
 //  - the rail (left): page navigation;
 //  - the main panel: Home (Sleep Mode + live status), Automations (feature
 //    switches), Detection (motion sleep detection + sleep-pose calibration),
-//    About (controls reference);
+//    Headset (live brightness / fan / color temperature sliders), About
+//    (controls reference);
 //  - the status bar (bottom): engine link, VRChat world, phase, clock, close.
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind};
 use egui_phosphor::regular as icons;
+use nemurixr_core::color_temperature::{MAX_KELVIN, MIN_KELVIN, NEUTRAL_KELVIN};
 use nemurixr_core::config::{Config, PerformanceLevel, ProfileIcon, Sensitivity, SleepAutoReplyConfig};
+use nemurixr_core::ipc::QuickSet;
+use nemurixr_core::state::{ColorTempStatus, QuickState};
 use nemurixr_core::perf::PerfApplied;
 use nemurixr_core::{SleepPhase, State};
 
@@ -21,6 +25,7 @@ pub enum Page {
     Home,
     Automations,
     Detection,
+    Headset,
     About,
 }
 
@@ -33,6 +38,8 @@ pub enum MenuAction {
     ClearPoses,
     /// Copy night profile `i` into the live settings.
     ApplyProfile(usize),
+    /// Set brightness / fan / color temperature (the Headset page).
+    SetQuick(QuickSet),
 }
 
 /// The glyph a profile icon shows as.
@@ -126,6 +133,7 @@ pub fn build_main(ctx: &egui::Context, st: &mut UiState, snap: &Snapshot, cfg: &
                 Page::Home => home(ui, snap, cfg, &mut action),
                 Page::Automations => automations(ui, snap, cfg, changed),
                 Page::Detection => detection(ui, st, snap, cfg, changed, &mut action),
+                Page::Headset => headset(ui, snap, &mut action),
                 Page::About => about(ui, snap),
             }
         });
@@ -580,6 +588,116 @@ fn detection(ui: &mut egui::Ui, st: &mut UiState, snap: &Snapshot, cfg: &mut Con
     });
 }
 
+/// Live headset controls, like OyasumiVR's quick brightness / fan / CCT
+/// sliders. The engine owns the ranges (`State::quick`) and refuses anything
+/// outside them; a change here wins over a running sleep fade for that slider
+/// until the next phase change.
+fn headset(ui: &mut egui::Ui, snap: &Snapshot, action: &mut MenuAction) {
+    w::page_header(ui, icons::SUN_DIM, "Headset", "Brightness, fan and color temperature — applied as you slide.");
+    if !snap.connected {
+        offline_strip(ui);
+    }
+    let q = &snap.state.quick;
+    let on = snap.connected;
+    let notes = quick_notes(q, snap.state.brightness_backend.is_some());
+    ui.spacing_mut().item_spacing.y = 12.0;
+
+    if let Some(v) = w::slider(
+        ui,
+        icons::SUN_DIM,
+        "Brightness",
+        q.brightness as f32,
+        q.brightness_min as f32..=q.brightness_max as f32,
+        1.0,
+        |v| format!("{v:.0} %"),
+        w::Track::Fill(theme::DAY),
+        &notes.brightness.0,
+        notes.brightness.1,
+        on && q.brightness_available,
+    ) {
+        *action = MenuAction::SetQuick(QuickSet { brightness: Some(v.round() as u8), ..Default::default() });
+    }
+    let fan_shown = if q.fan_forced { 100 } else { q.fan };
+    if let Some(v) = w::slider(
+        ui,
+        icons::FAN,
+        "Fan speed",
+        fan_shown as f32,
+        q.fan_min as f32..=100.0,
+        1.0,
+        |v| format!("{v:.0} %"),
+        w::Track::Fill(theme::DUSK),
+        &notes.fan.0,
+        notes.fan.1,
+        on && q.fan_available && !q.fan_forced,
+    ) {
+        *action = MenuAction::SetQuick(QuickSet { fan: Some(v.round() as u8), ..Default::default() });
+    }
+    let cct_on = matches!(q.color_temperature_status, ColorTempStatus::Ready | ColorTempStatus::Waiting);
+    if let Some(v) = w::slider(
+        ui,
+        icons::THERMOMETER,
+        "Color temperature",
+        q.color_temperature as f32,
+        MIN_KELVIN as f32..=MAX_KELVIN as f32,
+        50.0,
+        |v| format!("{v:.0} K"),
+        w::Track::Kelvin { min: MIN_KELVIN, max: MAX_KELVIN },
+        &notes.cct.0,
+        notes.cct.1,
+        on && cct_on,
+    ) {
+        *action = MenuAction::SetQuick(QuickSet { color_temperature: Some(snap_kelvin(v)), ..Default::default() });
+    }
+}
+
+/// Like OyasumiVR's slider: within 400 K of neutral snaps to 6600 K.
+fn snap_kelvin(v: f32) -> u32 {
+    let k = v.round().clamp(MIN_KELVIN as f32, MAX_KELVIN as f32) as u32;
+    if k.abs_diff(NEUTRAL_KELVIN) <= 400 {
+        NEUTRAL_KELVIN
+    } else {
+        k
+    }
+}
+
+/// The line under each Headset slider, and whether it's a warning.
+struct QuickNotes {
+    brightness: (String, bool),
+    fan: (String, bool),
+    cct: (String, bool),
+}
+
+fn quick_notes(q: &QuickState, has_backend: bool) -> QuickNotes {
+    let beyond = q.fan_available;
+    let brightness = if !q.brightness_available || !has_backend {
+        ("No Bigscreen Beyond or libmonado headset found".to_string(), false)
+    } else if beyond && q.brightness > 150 {
+        ("Above 150 % isn't supported by Bigscreen".to_string(), true)
+    } else if beyond && q.brightness > 100 {
+        (if q.fan_forced { "Overdrive — the fan is held at 100 %" } else { "Overdrive" }.to_string(), true)
+    } else {
+        (String::new(), false)
+    };
+    let fan = if !q.fan_available {
+        ("Needs a Bigscreen Beyond".to_string(), false)
+    } else if q.fan_forced {
+        ("Held at 100 % while brightness is above 100 % (overdrive fan safety)".to_string(), true)
+    } else if q.fan_min > 0 {
+        (format!("{} % minimum — the lowest Bigscreen supports", q.fan_min), false)
+    } else {
+        ("Safe fan speed limit off — the headset could overheat".to_string(), true)
+    };
+    let cct = match q.color_temperature_status {
+        ColorTempStatus::Unsupported => ("Needs the NemuriXR Monado build".to_string(), true),
+        ColorTempStatus::NoMonado => ("Needs Monado (no libmonado found)".to_string(), false),
+        ColorTempStatus::Waiting => ("Applies when Monado starts".to_string(), false),
+        ColorTempStatus::Ready if q.color_temperature == NEUTRAL_KELVIN => ("Neutral".to_string(), false),
+        ColorTempStatus::Ready => (String::new(), false),
+    };
+    QuickNotes { brightness, fan, cct }
+}
+
 /// Counting down to a pose capture — time to settle into position.
 fn capture_countdown(ui: &mut egui::Ui, secs: u32, frac: f32) {
     let rect = ui.available_rect_before_wrap();
@@ -656,7 +774,12 @@ pub fn build_rail(ctx: &egui::Context, st: &mut UiState, snap: &Snapshot) {
                 let (line, _) = ui.allocate_exact_size(egui::vec2(30.0, 9.0), Sense::hover());
                 ui.painter().hline(line.x_range(), line.center().y, Stroke::new(1.0f32, theme::alpha(Color32::WHITE, 0.10)));
 
-                for (glyph, page) in [(icons::HOUSE, Page::Home), (icons::SLIDERS_HORIZONTAL, Page::Automations), (icons::PERSON_SIMPLE_TAI_CHI, Page::Detection)] {
+                for (glyph, page) in [
+                    (icons::HOUSE, Page::Home),
+                    (icons::SLIDERS_HORIZONTAL, Page::Automations),
+                    (icons::PERSON_SIMPLE_TAI_CHI, Page::Detection),
+                    (icons::SUN_DIM, Page::Headset),
+                ] {
                     if w::icon_button(ui, 54.0, glyph, st.page == page).clicked() {
                         st.page = page;
                     }
@@ -740,6 +863,25 @@ mod tests {
         assert_eq!(v, "Now 50% res");
         assert_eq!(d, "vrctl not found");
         assert_eq!(perf_tile_text(&none, None, &PerformanceLevel::default()).1, "No changes while asleep");
+    }
+
+    #[test]
+    fn headset_notes_follow_the_safety_rules() {
+        let mut q = QuickState { brightness_available: true, fan_available: true, fan_min: 40, brightness_min: 10, brightness_max: 150, ..Default::default() };
+        q.color_temperature_status = ColorTempStatus::Unsupported;
+        let n = quick_notes(&q, true);
+        assert_eq!(n.cct, ("Needs the NemuriXR Monado build".to_string(), true));
+        assert!(n.fan.0.starts_with("40 % minimum") && !n.fan.1);
+        q.brightness = 120;
+        q.fan_forced = true;
+        let n = quick_notes(&q, true);
+        assert!(n.brightness.1 && n.fan.1 && n.fan.0.contains("overdrive fan safety"));
+        q.fan_available = false;
+        assert_eq!(quick_notes(&q, true).fan.0, "Needs a Bigscreen Beyond");
+        assert_eq!(snap_kelvin(6300.0), 6600);
+        assert_eq!(snap_kelvin(7000.0), 6600);
+        assert_eq!(snap_kelvin(7050.0), 7050);
+        assert_eq!(snap_kelvin(20.0), 1000);
     }
 
     #[test]

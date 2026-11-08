@@ -376,3 +376,133 @@ pub fn key_row(ui: &mut egui::Ui, keys: &str, what: &str) {
     p.galley(Pos2::new(rect.left(), rect.center().y - 10.0), fit_text(ui, keys, 14.5, theme::ON_SURFACE, key_w), Color32::WHITE);
     p.galley(Pos2::new(rect.left() + key_w + 10.0, rect.center().y - 9.0), fit_text(ui, what, 13.5, theme::ON_SURFACE_VAR, rect.width() - key_w - 10.0), Color32::WHITE);
 }
+
+/// What a slider's track shows.
+#[derive(Clone, Copy)]
+pub enum Track {
+    /// Filled up to the knob in this colour.
+    Fill(Color32),
+    /// The color temperature curve, warm (left) to cool (right), from `min`
+    /// to `max` Kelvin.
+    Kelvin { min: u32, max: u32 },
+}
+
+/// A laser-sized slider card: icon + label on the left, the value on the
+/// right, a thick track below, `note` under it (amber when `warn`). The whole
+/// card is the target: press anywhere and drag. Returns the new value while
+/// it's being moved (snapped to `step`), else `None`.
+#[allow(clippy::too_many_arguments)]
+pub fn slider(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    label: &str,
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    format: impl Fn(f32) -> String,
+    track: Track,
+    note: &str,
+    warn: bool,
+    enabled: bool,
+) -> Option<f32> {
+    let (lo, hi) = (*range.start(), *range.end());
+    let height = if note.is_empty() { 96.0 } else { 116.0 };
+    let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), sense);
+    note_hover(ui, &resp);
+    let h = if enabled { hover_t(ui, &resp) } else { 0.0 };
+    let dim = if enabled { 1.0 } else { 0.42 };
+
+    // While held, the knob follows the laser (not the engine's echo).
+    let drag_id = resp.id.with("drag");
+    let rail = Rect::from_min_max(Pos2::new(rect.left() + 22.0, rect.top() + 62.0), Pos2::new(rect.right() - 22.0, rect.top() + 76.0));
+    let mut changed = None;
+    let held = enabled && (resp.is_pointer_button_down_on() || resp.dragged());
+    let shown = if held {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let t = ((pos.x - rail.left()) / rail.width()).clamp(0.0, 1.0);
+            let mut v = lo + t * (hi - lo);
+            if step > 0.0 {
+                v = (v / step).round() * step;
+            }
+            let v = v.clamp(lo, hi);
+            // Report each new value once: on press if it moved the knob, then
+            // whenever the drag changes it (even back to where it started).
+            let report = match ui.ctx().data(|d| d.get_temp::<f32>(drag_id)) {
+                None => (v - value).abs() > f32::EPSILON,
+                Some(prev) => (v - prev).abs() > f32::EPSILON,
+            };
+            if report {
+                changed = Some(v);
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(drag_id, v));
+            v
+        } else {
+            value
+        }
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<f32>(drag_id));
+        value
+    };
+
+    let p = ui.painter();
+    let radius = CornerRadius::same(18);
+    p.rect_filled(rect, radius, theme::mix(theme::SURFACE_CONTAINER, theme::HOVER, h * 0.5));
+    p.rect_stroke(rect, radius, Stroke::new(1.0f32, theme::alpha(Color32::WHITE, 0.05 + 0.06 * h)), StrokeKind::Inside);
+    let accent = match track {
+        Track::Fill(c) => c,
+        Track::Kelvin { .. } => theme::DAY,
+    };
+    let chip = Rect::from_min_size(Pos2::new(rect.left() + 18.0, rect.top() + 12.0), egui::vec2(36.0, 36.0));
+    icon_chip(p, chip, glyph, theme::alpha(accent, dim), dim);
+    p.galley(Pos2::new(chip.right() + 12.0, chip.center().y - 11.0), fit_text(ui, label, 17.0, theme::alpha(theme::ON_SURFACE, dim), rail.width() - 160.0), Color32::WHITE);
+    p.text(Pos2::new(rect.right() - 22.0, chip.center().y), Align2::RIGHT_CENTER, format(shown), FontId::proportional(24.0), theme::alpha(Color32::WHITE, dim));
+
+    // The track.
+    let t = if hi > lo { ((shown - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 };
+    let r = rail.height() / 2.0;
+    p.rect_filled(rail, CornerRadius::same(r as u8), theme::alpha(theme::SURFACE_CONTAINER_HIGH, dim));
+    match track {
+        Track::Fill(c) => {
+            let filled = Rect::from_min_max(rail.min, Pos2::new(rail.left() + rail.width() * t, rail.bottom()));
+            if filled.width() > 1.0 {
+                p.rect_filled(filled, CornerRadius::same(r as u8), theme::alpha(c, dim));
+            }
+        }
+        Track::Kelvin { min, max } => {
+            let colour = |f: f32| {
+                let k = min as f32 + f * (max - min) as f32;
+                let [cr, cg, cb] = nemurixr_core::color_temperature::kelvin_to_f32_gains(k.round() as u32);
+                // Opaque, so the round caps don't double up over the strip.
+                theme::mix(theme::SURFACE_CONTAINER_HIGH, Color32::from_rgb((cr * 255.0) as u8, (cg * 255.0) as u8, (cb * 255.0) as u8), 0.9 * dim)
+            };
+            let inner = rail.shrink2(egui::vec2(r, 0.0));
+            let mut mesh = egui::Mesh::default();
+            const N: usize = 24;
+            for i in 0..=N {
+                let f = i as f32 / N as f32;
+                let x = inner.left() + inner.width() * f;
+                let c = colour(f);
+                mesh.colored_vertex(Pos2::new(x, inner.top()), c);
+                mesh.colored_vertex(Pos2::new(x, inner.bottom()), c);
+                if i > 0 {
+                    let k = (i as u32) * 2;
+                    mesh.add_triangle(k - 2, k - 1, k);
+                    mesh.add_triangle(k - 1, k, k + 1);
+                }
+            }
+            p.add(egui::Shape::mesh(mesh));
+            p.circle_filled(Pos2::new(inner.left(), rail.center().y), r, colour(0.0));
+            p.circle_filled(Pos2::new(inner.right(), rail.center().y), r, colour(1.0));
+        }
+    }
+    let knob = Pos2::new(rail.left() + rail.width() * t, rail.center().y);
+    let grow = if held { 3.0 } else { h * 2.0 };
+    p.circle_filled(knob, 15.0 + grow + 4.0, theme::alpha(Color32::BLACK, 0.25 * dim));
+    p.circle_filled(knob, 15.0 + grow, theme::alpha(Color32::WHITE, dim));
+    if !note.is_empty() {
+        let colour = if warn { theme::WARN } else { theme::ON_SURFACE_VAR };
+        p.galley(Pos2::new(rect.left() + 22.0, rail.bottom() + 12.0), fit_text(ui, note, 13.0, theme::alpha(colour, if enabled || warn { 1.0 } else { 0.8 }), rect.width() - 44.0), Color32::WHITE);
+    }
+    changed
+}

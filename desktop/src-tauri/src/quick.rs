@@ -79,6 +79,11 @@ impl<T: Coalesce> Throttle<T> {
         })
     }
 
+    /// What's waiting to be applied, if anything.
+    pub fn pending(&self) -> Option<&T> {
+        self.pending.as_ref()
+    }
+
     /// The pending value if it's due at `now` (and mark it applied).
     pub fn take(&mut self, now: Instant) -> Option<T> {
         if self.due_in(now)? > Duration::ZERO {
@@ -328,7 +333,13 @@ impl Engine {
     pub(crate) fn quick_state(&self) -> QuickState {
         let limits = self.quick_limits();
         let cur = *self.bright_current.lock().unwrap();
-        let (brightness, fan) = cur.unwrap_or_else(|| self.quick_seed(&limits));
+        let (mut brightness, mut fan) = cur.unwrap_or_else(|| self.quick_seed(&limits));
+        // Show what's queued, not what was last written, so a slider that was
+        // just let go doesn't jump back for a poll.
+        if let Some(job) = self.quick.queue.0.lock().unwrap().pending() {
+            brightness = job.values.brightness.unwrap_or(brightness);
+            fan = job.values.fan.unwrap_or(fan);
+        }
         QuickState {
             brightness,
             fan,
