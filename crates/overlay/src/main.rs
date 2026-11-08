@@ -414,8 +414,9 @@ fn run() -> Result<()> {
                     toasts.push(Toast::for_phase(p, &cfg));
                 }
                 MenuAction::ApplyProfile(i) => {
+                    // The engine applies its own stored copy of the profile.
+                    link.apply_profile(i);
                     cfg.apply_profile(i);
-                    cfg_changed = true;
                     input.pulse(&xr.session, it.hand_left.unwrap_or(false));
                 }
                 MenuAction::CapturePose => capture_at = Some(now + CALIB_DELAY),

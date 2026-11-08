@@ -672,8 +672,19 @@ pub fn run() {
     overlay_launcher::spawn_watcher(engine.clone(), overlay_child.clone());
 
     // IPC server for the VR overlay (reads state, sends sleep/config commands).
+    // Only the overlay process we launched may connect (checked per connection
+    // via SO_PEERCRED), unless the explicit development override is set.
     {
         let e = engine.clone();
+        let launched = overlay_child.clone();
+        let allow_any = overlay_launcher::ipc_dev_override();
+        if allow_any {
+            log::warn!(
+                "{}=1: the control socket accepts ANY process of this user (development only)",
+                overlay_launcher::IPC_DEV_OVERRIDE_ENV
+            );
+        }
+        let authorize = move |peer: &ipc::PeerCred| allow_any || overlay_launcher::is_overlay_pid(&launched, peer.pid);
         if let Err(err) = ipc::serve(move |req| {
             let mut g = e.lock().unwrap();
             g.last_overlay_seen = Some(Instant::now());
@@ -681,7 +692,20 @@ pub fn run() {
                 Request::GetConfig => Response::Config { config: g.config.clone() },
                 Request::GetState => Response::State { state: g.snapshot() },
                 Request::SetConfig { config } => {
-                    g.apply_config(config);
+                    // Only the overlay's own switches + pose calibration are taken;
+                    // commands, OSC targets, lists and paths stay desktop-only.
+                    let mut merged = g.config.clone();
+                    merged.merge_overlay_changes(&config);
+                    g.apply_config(merged);
+                    Response::Ok
+                }
+                Request::ApplyProfile { index } => {
+                    if index >= g.config.profiles.len() {
+                        return Response::Error { message: "no such profile".into() };
+                    }
+                    let mut cfg = g.config.clone();
+                    cfg.apply_profile(index);
+                    g.apply_config(cfg);
                     Response::Ok
                 }
                 Request::SetPhase { phase, trigger } => {
@@ -702,8 +726,8 @@ pub fn run() {
                     Response::Ok
                 }
             }
-        }) {
-            log::warn!("IPC server failed to start: {err} (overlay won't be able to connect)");
+        }, authorize) {
+            log::error!("IPC server failed to start: {err:#} (the VR overlay won't be able to connect)");
         }
     }
 

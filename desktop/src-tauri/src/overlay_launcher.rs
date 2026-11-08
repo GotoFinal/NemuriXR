@@ -12,6 +12,23 @@ const POLL: Duration = Duration::from_secs(10);
 
 pub type OverlayChild = Arc<Mutex<Option<Child>>>;
 
+/// Development escape hatch: with this set to `1`, the control socket accepts
+/// any process running as the same user (e.g. an overlay started by hand from
+/// a terminal). Off by default — normally only the overlay this app launched
+/// may connect.
+pub const IPC_DEV_OVERRIDE_ENV: &str = "NEMURIXR_IPC_ALLOW_ANY_PEER";
+
+pub fn ipc_dev_override() -> bool {
+    std::env::var(IPC_DEV_OVERRIDE_ENV).is_ok_and(|v| v == "1")
+}
+
+/// True if `pid` is the overlay process we spawned and still own. The child is
+/// only reaped (`try_wait`) under this same lock, and an un-reaped PID can't be
+/// reused, so a match really is our overlay.
+pub fn is_overlay_pid(child: &OverlayChild, pid: i32) -> bool {
+    child.lock().unwrap().as_ref().is_some_and(|c| i64::from(c.id()) == i64::from(pid))
+}
+
 /// Monado's compositor IPC socket exists iff a Monado VR session is running.
 fn monado_present() -> bool {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {

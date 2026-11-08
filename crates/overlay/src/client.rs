@@ -26,6 +26,7 @@ pub struct Detection {
 enum Cmd {
     SetPhase(SleepPhase, SleepTrigger),
     SetConfig(Config),
+    ApplyProfile(usize),
     SetSleepingPosition(SleepPosition),
     StopAlarm,
 }
@@ -106,49 +107,73 @@ impl EngineLink {
         let _ = self.tx.send(Cmd::SetPhase(phase, trigger));
     }
 
+    /// Submit the overlay's edits (feature switches, sleep-pose calibration).
+    /// The engine only takes the fields the overlay is allowed to change.
     pub fn set_config(&self, config: Config) {
         self.shared.lock().unwrap().config = config.clone();
         let _ = self.tx.send(Cmd::SetConfig(config));
     }
-}
 
-fn worker(shared: Arc<Mutex<LinkState>>, rx: Receiver<Cmd>) {
-    loop {
-        match Client::connect() {
-            Ok(mut c) => {
-                if let Ok(cfg) = c.get_config() {
-                    shared.lock().unwrap().config = cfg;
-                }
-                shared.lock().unwrap().connected = true;
-                if !pump(&mut c, &shared, &rx) {
-                    shared.lock().unwrap().connected = false;
-                }
-            }
-            Err(_) => {
-                shared.lock().unwrap().connected = false;
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        }
+    /// Switch to night profile `i`: reflected locally at once, applied by the
+    /// engine from its own stored copy of the profile.
+    pub fn apply_profile(&self, i: usize) {
+        self.shared.lock().unwrap().config.apply_profile(i);
+        let _ = self.tx.send(Cmd::ApplyProfile(i));
     }
 }
 
-/// Poll state + flush commands until the connection drops. Returns false on drop.
-fn pump(c: &mut Client, shared: &Arc<Mutex<LinkState>>, rx: &Receiver<Cmd>) -> bool {
+fn worker(shared: Arc<Mutex<LinkState>>, rx: Receiver<Cmd>) {
+    let mut last_err: Option<String> = None;
+    loop {
+        let result = Client::connect().and_then(|mut c| {
+            // The engine closes connections it doesn't trust right after the
+            // accept, so only count as connected once a request succeeds.
+            let cfg = c.get_config()?;
+            Ok((c, cfg))
+        });
+        match result {
+            Ok((mut c, cfg)) => {
+                last_err = None;
+                {
+                    let mut g = shared.lock().unwrap();
+                    g.config = cfg;
+                    g.connected = true;
+                }
+                pump(&mut c, &shared, &rx);
+                shared.lock().unwrap().connected = false;
+            }
+            Err(e) => {
+                shared.lock().unwrap().connected = false;
+                let msg = e.to_string();
+                if last_err.as_deref() != Some(msg.as_str()) {
+                    log::info!("desktop engine not reachable: {msg}");
+                    last_err = Some(msg);
+                }
+            }
+        }
+        // Never spin: back off before reconnecting.
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Poll state + flush commands until the connection drops.
+fn pump(c: &mut Client, shared: &Arc<Mutex<LinkState>>, rx: &Receiver<Cmd>) {
     loop {
         while let Ok(cmd) = rx.try_recv() {
             let r = match cmd {
                 Cmd::SetPhase(p, t) => c.set_phase(p, t),
                 Cmd::SetConfig(cfg) => c.set_config(cfg),
+                Cmd::ApplyProfile(i) => c.apply_profile(i),
                 Cmd::SetSleepingPosition(pos) => c.set_sleeping_position(pos),
                 Cmd::StopAlarm => c.stop_alarm(),
             };
             if r.is_err() {
-                return false;
+                return;
             }
         }
         match c.get_state() {
             Ok(st) => shared.lock().unwrap().state = st,
-            Err(_) => return false,
+            Err(_) => return,
         }
         if let Ok(cfg) = c.get_config() {
             shared.lock().unwrap().config = cfg;

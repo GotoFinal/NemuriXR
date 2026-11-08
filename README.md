@@ -105,7 +105,7 @@ cargo run -p nemurixr-overlay
 cargo run -p nemurixr-overlay -- --preview overlay-preview
 ```
 
-The project is a Rust workspace `crates/core` (shared config, live state, and the IPC protocol) and `crates/overlay` (the OpenXR overlay) alongside `desktop/`, a Tauri v2 + Svelte 5 app that hosts the always-on engine and has a tray. The two halves talk over a Unix socket, with the desktop as the server. Config lives at `~/.config/nemurixr/config.json`.
+The project is a Rust workspace `crates/core` (shared config, live state, and the IPC protocol) and `crates/overlay` (the OpenXR overlay) alongside `desktop/`, a Tauri v2 + Svelte 5 app that hosts the always-on engine and has a tray. The two halves talk over a Unix socket, with the desktop as the server. The desktop only accepts the overlay it launched; to connect one you started by hand, launch the desktop app with `NEMURIXR_IPC_ALLOW_ANY_PEER=1`. Config lives at `~/.config/nemurixr/config.json`.
 
 Overlay environment variables: `NEMURI_OPACITY` (0–1), `NEMURI_NO_ALPHA`, `NEMURI_NO_LASER`, `NEMURI_FLAT` (flat panels instead of the curved dashboard), `NEMURI_START_OPEN` (open the menu on launch, handy with Monado's simulated headset where there's no controller to double-tap).
 
