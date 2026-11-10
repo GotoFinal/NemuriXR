@@ -13,7 +13,6 @@
     scriptsSetCommands,
     scriptsSetEnabled,
     scriptsSetMaster,
-    scriptsSetOscInput,
     scriptsWrite,
     validScriptName,
   } from "$lib/scripting";
@@ -183,18 +182,6 @@
     }
   }
 
-  async function setAdvertise(advertise: boolean) {
-    if (!ov) return;
-    await scriptsSetOscInput({ ...ov.osc_input, advertise });
-    refresh();
-  }
-  async function setPort(v: string) {
-    if (!ov) return;
-    const port = Math.max(0, Math.min(65535, Math.floor(Number(v) || 0)));
-    await scriptsSetOscInput({ ...ov.osc_input, port });
-    refresh();
-  }
-
   function time(ms: number) {
     return new Date(ms).toLocaleTimeString([], { hour12: false });
   }
@@ -261,6 +248,10 @@
         </p>
       {/if}
       <p class="note">New scripts start switched off. A script that keeps failing is switched off and its error shown here.</p>
+      <p class="note">
+        Scripts get avatar parameters from VRChat while any script runs; how they're received is set in the
+        <b>OSC</b> tab under <i>Receiving from VRChat</i>.
+      </p>
     {:else}
       <p class="empty">Loading…</p>
     {/if}
@@ -342,45 +333,6 @@
     <p class="note">Commands run through <code>sh -c</code> on this computer. Only enter commands you trust.</p>
   </GlassCard>
 
-  {#if ov}
-    {@const st = ov.osc_status}
-    <GlassCard
-      title="Avatar parameters from VRChat"
-      desc="Scripts receive VRChat's avatar parameters without taking over its OSC output port: NemuriXR announces itself over OSCQuery and VRChat sends to it alongside any other OSC app. This runs only while a script is running."
-    >
-      <div class="rows">
-        <div class="row">
-          <div class="txt"><span class="t">Status</span></div>
-          <span class="val">
-            {#if st.running}
-              listening on UDP {st.udp_port ?? "—"}{st.advertised ? ` · OSCQuery http ${st.http_port}` : ""} · {st.packets} packets
-            {:else}
-              off (no script running)
-            {/if}
-          </span>
-        </div>
-        <div class="row">
-          <div class="txt"><span class="t">VRChat OSCQuery</span><span class="d">Where parameter types and values are read</span></div>
-          <span class="val">{st.vrchat_oscquery ?? "not found"}</span>
-        </div>
-        <div class="row">
-          <div class="txt"><span class="t">Current avatar</span></div>
-          <span class="val mono">{st.avatar_id ?? "unknown"} · {st.params_known} parameters</span>
-        </div>
-        <div class="row">
-          <div class="txt">
-            <span class="t">Advertise over OSCQuery</span>
-            <span class="d">Off = only listen on the fixed port below (e.g. fed by an OSC router)</span>
-          </div>
-          <Toggle checked={ov.osc_input.advertise} label="Advertise over OSCQuery" onchange={() => setAdvertise(!ov!.osc_input.advertise)} />
-        </div>
-        <div class="row">
-          <div class="txt"><span class="t">UDP port</span><span class="d">0 = pick a free port (normal with OSCQuery)</span></div>
-          <input class="field port" type="number" min="0" max="65535" value={ov.osc_input.port} onchange={(e) => setPort(e.currentTarget.value)} />
-        </div>
-      </div>
-    </GlassCard>
-  {/if}
 </div>
 
 <style>
@@ -536,9 +488,6 @@
     outline: none;
     border-color: hsl(var(--primary) / 0.6);
   }
-  .field.port {
-    width: 96px;
-  }
   .editor {
     display: block;
     width: 100%;
@@ -625,11 +574,5 @@
   }
   .cmd .name-in {
     flex: 0 0 160px;
-  }
-  .val {
-    font-size: 13px;
-    font-variant-numeric: tabular-nums;
-    text-align: right;
-    overflow-wrap: anywhere;
   }
 </style>

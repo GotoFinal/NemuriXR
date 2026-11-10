@@ -1,4 +1,6 @@
 <script lang="ts">
+  import ParamInput from "$lib/components/ParamInput.svelte";
+  import type { ParamSuggestion } from "$lib/scripting";
   import type { OscArg, OscMessage } from "$lib/types";
 
   interface Props {
@@ -22,6 +24,11 @@
     message.args = [{ kind: arg.kind, value } as OscArg];
     onchange?.();
   }
+  /** A suggested parameter was picked: use its type. */
+  function picked(s: ParamSuggestion) {
+    if (s.type !== arg.kind) setKind(s.type);
+    else onchange?.();
+  }
   function setDelay(v: number) {
     message.delay_ms = Math.max(0, Math.round(v || 0));
     onchange?.();
@@ -29,12 +36,13 @@
 </script>
 
 <div class="row">
-  <input
+  <ParamInput
     class="addr"
-    type="text"
+    prefix="/avatar/parameters/"
     placeholder="/avatar/parameters/…"
     bind:value={message.address}
     oninput={() => onchange?.()}
+    onpick={picked}
   />
 
   <select class="kind" value={arg.kind} onchange={(e) => setKind(e.currentTarget.value as Kind)}>
@@ -73,7 +81,8 @@
     padding: 7px 0;
   }
   input,
-  select {
+  select,
+  .row :global(input.addr) {
     height: 34px;
     border-radius: var(--radius-s);
     border: 1px solid hsl(var(--glass-border) / 0.1);
@@ -84,12 +93,12 @@
     font-family: inherit;
   }
   input:focus,
-  select:focus {
+  select:focus,
+  .row :global(input.addr:focus) {
     outline: none;
     border-color: hsl(var(--primary) / 0.6);
   }
-  .addr {
-    flex: 1;
+  .row :global(input.addr) {
     min-width: 0;
   }
   .kind {

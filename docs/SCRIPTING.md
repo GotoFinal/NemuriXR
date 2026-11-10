@@ -213,6 +213,7 @@ the same group) and a `default`:
 | `number` | a number | `min`, `max`, `step` (the input's increment; not enforced), `integer = true` (whole numbers only) | 0 (or `min` / `max` if 0 is outside them) |
 | `string` | one line of text | `max_length` (characters; default 256, at most 4096) | `""` |
 | `choice` | one of `options` | `options = { "a", "b", … }` (1–64) | the first option |
+| `param` | an avatar parameter name, without `/avatar/parameters/` (`""` = none); the Scripts tab suggests [parameters it has seen](#receiving-avatar-parameters-osc-input) as you type | | `""` |
 | `list` | a list of strings (one per line in the Scripts tab) | | `{}` |
 | `lines` | a `param_script` list (one line per line; the Scripts tab marks each line `param_script` would skip, with the same parser) — pass it straight to `param_script` | | `{}` |
 | `button` | none — a button in the Settings panel ([below](#buttons-and-live-settings)) | `on_click = function(cfg) … end` (required); no `default` | |
@@ -377,13 +378,27 @@ last value received or sent (values NemuriXR sends are remembered, since VRChat
 isn't guaranteed to echo them back).
 
 **Fallback:** if the advertisement doesn't suit your setup, switch *Advertise
-over OSCQuery* off in the Scripts tab and set a fixed UDP port, then forward
+over OSCQuery* off in the **OSC** tab (*Receiving from VRChat*) and set a fixed UDP port, then forward
 VRChat's output to it from your OSC router. Parameter types still come from
 VRChat's OSCQuery.
 
-The Scripts tab shows the input's ports, whether VRChat's OSCQuery was found,
-the current avatar id, how many parameters are known and how many packets
-arrived.
+The OSC tab's *Receiving from VRChat* card shows the input's ports, whether
+VRChat's OSCQuery was found, the current avatar id, how many parameters are
+known and how many packets arrived.
+
+**Remembered parameters.** Every parameter NemuriXR comes across — listed by
+VRChat's OSCQuery for an avatar, received, or sent by a script — is remembered
+with its type, the avatar and when it was last seen, in
+`~/.local/state/nemurixr/params.json` (up to 5000; the oldest go first). Parameter
+fields (OSC messages, `param` settings) suggest from that list: type parts of
+words in order — `eyClo` finds `EyeClosed`, `FT/v2/EyeClosedLeft` and
+`Eye_Closed`, `eye closed` and `ecl` work too — exact and prefix matches come
+first, then the current avatar's parameters, then the most recently seen.
+Names avatar tools generate are kept out of the way: ones with a `$` (Modular
+Avatar's `…$synthetic$…` drivers) are only suggested when your search has a `$`
+or `synth` in it, and `…/Internal/…` ones come after every other match. When
+no script is running, opening a parameter field looks VRChat's OSCQuery up once
+(at most every 15 s) to list the current avatar's parameters.
 
 ## Example: react to arrivals
 

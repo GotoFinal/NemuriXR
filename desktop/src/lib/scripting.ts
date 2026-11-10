@@ -64,7 +64,7 @@ export const scriptsWrite = (file: string, text: string) => invoke("scripts_writ
 
 // ---- per-script settings (crates/scripting/src/settings.rs) ----
 
-export type SettingType = "bool" | "number" | "string" | "choice" | "list" | "lines" | "button";
+export type SettingType = "bool" | "number" | "string" | "choice" | "param" | "list" | "lines" | "button";
 export type SettingValue = boolean | number | string | string[];
 
 /** One setting a script declared with `settings { … }`. */
@@ -126,6 +126,36 @@ export const scriptsSetSettings = (file: string, values: SettingsUpdate) =>
   invoke<SettingsView>("scripts_set_settings", { file, values });
 /** Press a `button` setting of a running script. */
 export const scriptsPress = (file: string, key: string) => invoke("scripts_press", { file, key });
+
+// ---- avatar parameter suggestions (crates/scripting/src/catalog.rs) ----
+
+export type ParamType = "bool" | "int" | "float";
+
+export interface ParamSuggestion {
+  name: string;
+  type: ParamType;
+  last_seen_ms: number;
+  /** On the avatar you're wearing now. */
+  on_avatar: boolean;
+  /** Matched [start, end) character ranges in `name`. */
+  hits: [number, number][];
+}
+
+export interface ParamSuggestions {
+  items: ParamSuggestion[];
+  known: number;
+  /** A lookup of the current avatar's parameters started; ask again shortly. */
+  refreshing: boolean;
+}
+
+export interface OscInputOverview {
+  osc_input: OscInputConfig;
+  osc_status: OscInputStatus;
+  known_params: number;
+}
+export const oscInputOverview = () => invoke<OscInputOverview>("osc_input_overview");
+
+export const paramsSuggest = (query: string, limit = 12) => invoke<ParamSuggestions>("params_suggest", { query, limit });
 
 /** Same rule as the backend: letters, digits, - _ . ending in .lua or .luau, no leading dot. */
 export function validScriptName(name: string): boolean {

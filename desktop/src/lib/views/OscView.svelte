@@ -1,12 +1,43 @@
 <script lang="ts">
+  import { onDestroy, onMount } from "svelte";
   import { app, save, saveSoon } from "$lib/state.svelte";
   import { sendOsc } from "$lib/api";
+  import { oscInputOverview, scriptsSetOscInput } from "$lib/scripting";
+  import type { OscInputOverview } from "$lib/scripting";
   import type { OscMessage } from "$lib/types";
   import GlassCard from "$lib/components/GlassCard.svelte";
   import OscRow from "$lib/components/OscRow.svelte";
   import Toggle from "$lib/components/Toggle.svelte";
 
   const target = $derived(app.state?.osc_target ?? null);
+
+  // Receiving from VRChat (the scripts' OSC input).
+  let inp = $state<OscInputOverview | null>(null);
+  let inpTimer: ReturnType<typeof setInterval> | undefined;
+  async function refreshInput() {
+    try {
+      inp = await oscInputOverview();
+    } catch {
+      /* next poll retries */
+    }
+  }
+  onMount(() => {
+    refreshInput();
+    inpTimer = setInterval(refreshInput, 1500);
+  });
+  onDestroy(() => clearInterval(inpTimer));
+
+  async function setAdvertise(advertise: boolean) {
+    if (!inp) return;
+    await scriptsSetOscInput({ ...inp.osc_input, advertise });
+    refreshInput();
+  }
+  async function setPort(v: string) {
+    if (!inp) return;
+    const port = Math.max(0, Math.min(65535, Math.floor(Number(v) || 0)));
+    await scriptsSetOscInput({ ...inp.osc_input, port });
+    refreshInput();
+  }
 
   function addMsg(list: OscMessage[]) {
     list.push({ address: "/avatar/parameters/", args: [{ kind: "bool", value: true }], delay_ms: 0 });
@@ -21,10 +52,11 @@
 {#if app.config}
   {@const osc = app.config.osc}
   <div class="view">
-    <h2>OSC Automations</h2>
+    <h2>OSC</h2>
     <p class="lede">
       Send OSC messages to VRChat when you sleep and wake — e.g. flip an avatar parameter to trigger a sleep animation.
       Each message can wait a delay, so a list runs as a sequence. VRChat's OSC must be enabled (it is by default).
+      Parameter fields suggest the parameters NemuriXR has seen — type parts of words in order, e.g. <code>eyClo</code>.
     </p>
 
     {#each [{ key: "awake" as const, title: "When I wake up", list: osc.on_wake }, { key: "prepare" as const, title: "When I prepare to sleep", list: osc.on_prepare }, { key: "sleep" as const, title: "When I go to sleep", list: osc.on_sleep }] as group (group.key)}
@@ -46,7 +78,7 @@
       </GlassCard>
     {/each}
 
-    <GlassCard title="Connection">
+    <GlassCard title="Sending to VRChat" desc="Where the messages above (and scripts' parameter changes) go.">
       <div class="rows">
         <div class="row">
           <div class="txt">
@@ -68,6 +100,53 @@
         </div>
       </div>
     </GlassCard>
+
+    {#if inp}
+      {@const st = inp.osc_status}
+      <GlassCard
+        title="Receiving from VRChat"
+        desc="Avatar parameters for scripts, without taking over VRChat's OSC output port: NemuriXR announces itself over OSCQuery and VRChat sends to it alongside any other OSC app. This runs only while a script is running."
+      >
+        <div class="rows">
+          <div class="row">
+            <div class="txt"><span class="t">Status</span></div>
+            <span class="target">
+              {#if st.running}
+                listening on UDP {st.udp_port ?? "—"}{st.advertised ? ` · OSCQuery http ${st.http_port}` : ""} · {st.packets} packets
+              {:else}
+                off (no script running)
+              {/if}
+            </span>
+          </div>
+          <div class="row">
+            <div class="txt"><span class="t">VRChat OSCQuery</span><span class="d">Where parameter types and values are read</span></div>
+            <span class="target">{st.vrchat_oscquery ?? "not found"}</span>
+          </div>
+          <div class="row">
+            <div class="txt"><span class="t">Current avatar</span></div>
+            <span class="target">{st.avatar_id ?? "unknown"} · {st.params_known} parameters</span>
+          </div>
+          <div class="row">
+            <div class="txt">
+              <span class="t">Remembered parameters</span>
+              <span class="d">Every parameter seen on any avatar, for the suggestions in parameter fields</span>
+            </div>
+            <span class="target">{inp.known_params}</span>
+          </div>
+          <div class="row">
+            <div class="txt">
+              <span class="t">Advertise over OSCQuery</span>
+              <span class="d">Off = only listen on the fixed port below (e.g. fed by an OSC router)</span>
+            </div>
+            <Toggle checked={inp.osc_input.advertise} label="Advertise over OSCQuery" onchange={() => setAdvertise(!inp!.osc_input.advertise)} />
+          </div>
+          <div class="row">
+            <div class="txt"><span class="t">UDP port</span><span class="d">0 = pick a free port (normal with OSCQuery)</span></div>
+            <input class="port" type="number" min="0" max="65535" value={inp.osc_input.port} onchange={(e) => setPort(e.currentTarget.value)} />
+          </div>
+        </div>
+      </GlassCard>
+    {/if}
   </div>
 {/if}
 
@@ -148,7 +227,8 @@
     display: flex;
     gap: 8px;
   }
-  .hp input {
+  .hp input,
+  input.port {
     height: 34px;
     border-radius: var(--radius-s);
     border: 1px solid hsl(var(--glass-border) / 0.1);
@@ -163,5 +243,15 @@
   }
   .hp input[type="number"] {
     width: 84px;
+  }
+  input.port {
+    width: 96px;
+  }
+  .target {
+    text-align: right;
+    overflow-wrap: anywhere;
+  }
+  .lede code {
+    font-size: 12.5px;
   }
 </style>

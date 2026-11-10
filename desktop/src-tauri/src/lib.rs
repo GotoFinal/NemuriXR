@@ -893,7 +893,9 @@ pub fn run() {
             script_host::scripts_settings,
             script_host::scripts_check_settings,
             script_host::scripts_set_settings,
-            script_host::scripts_press
+            script_host::scripts_press,
+            script_host::params_suggest,
+            script_host::osc_input_overview
         ])
         .setup(|app| {
             // System tray: left-click opens the window; the menu has Open + Quit.

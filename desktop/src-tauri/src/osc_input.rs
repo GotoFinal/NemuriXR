@@ -22,6 +22,11 @@
 // value, and a script's `osc_get`/`param_script` read a parameter live
 // (`/avatar/parameters/<name>`) when VRChat is reachable. Without OSCQuery
 // (advertisement off) a fixed `port` can be fed by an OSC router instead.
+//
+// Every parameter seen (OSCQuery list, OSC input, script sends) also goes into
+// the persistent `ParamCatalog` behind parameter fields' suggestions. When no
+// script runs (so this input is off), `refresh_catalog` looks VRChat's
+// OSCQuery up once to list the current avatar's parameters.
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -34,6 +39,7 @@ use rosc::{OscPacket, OscType};
 use serde::Serialize;
 
 use nemurixr_core::scripting::OscInputConfig;
+use nemurixr_scripting::catalog::ParamCatalog;
 use nemurixr_scripting::oscquery;
 use nemurixr_scripting::params::ParamStore;
 use nemurixr_scripting::{Event, OscValue, ParamType};
@@ -68,6 +74,10 @@ struct Running {
 
 pub struct OscInput {
     pub params: Arc<ParamStore>,
+    /// Every parameter ever seen (persisted; for suggestions).
+    pub catalog: Arc<ParamCatalog>,
+    /// When `refresh_catalog` last looked VRChat up (rate limit).
+    catalog_poke: Mutex<Option<Instant>>,
     vrchat_http: Arc<RwLock<Option<SocketAddr>>>,
     sink: Sink,
     /// Deliver `osc` events (some running script handles them).
@@ -78,7 +88,7 @@ pub struct OscInput {
 }
 
 impl OscInput {
-    pub fn new(sink: Sink) -> Arc<Self> {
+    pub fn new(sink: Sink, catalog: Arc<ParamCatalog>) -> Arc<Self> {
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_millis(1500))
             .no_proxy()
@@ -86,6 +96,8 @@ impl OscInput {
             .unwrap_or_else(|_| reqwest::blocking::Client::new());
         Arc::new(OscInput {
             params: Arc::new(ParamStore::new()),
+            catalog,
+            catalog_poke: Mutex::new(None),
             vrchat_http: Arc::new(RwLock::new(None)),
             sink,
             want_osc_events: Arc::new(AtomicBool::new(false)),
@@ -263,6 +275,7 @@ impl OscInput {
     fn handle_message(self: &Arc<Self>, addr: &str, args: &[OscType]) {
         if addr == "/avatar/change" {
             if let Some(OscType::String(id)) = args.first() {
+                self.catalog.avatar_changed(id);
                 if self.params.avatar_changed(id) {
                     (self.sink)(Event::AvatarChanged { avatar_id: id.clone() });
                 }
@@ -281,6 +294,8 @@ impl OscInput {
             return;
         }
         self.params.observe(name, value);
+        let ty = self.params.get(name).map_or(value.param_type(), |(t, _)| t);
+        self.catalog.seen(name, ty, nemurixr_scripting::wall_ms());
         if self.want_osc_events.load(Ordering::Relaxed) {
             let value = self.params.get(name).map_or(value, |(_, v)| v);
             (self.sink)(Event::Osc { name: name.to_string(), value });
@@ -297,8 +312,38 @@ impl OscInput {
             let id = oscquery::avatar_id(&v);
             let params = oscquery::collect_params(&v);
             log::info!("OSC input: avatar {} has {} parameters", id.as_deref().unwrap_or("?"), params.len());
+            me.catalog.listed(id.as_deref(), params.iter().map(|(n, t, _)| (n.clone(), *t)), nemurixr_scripting::wall_ms());
             me.params.apply_snapshot(id, params, true);
         });
+    }
+
+    /// Bring the catalog up to date with the avatar VRChat has on now, at most
+    /// every 15 s (in the background). Returns true if a lookup started. While
+    /// the input runs, that's a fresh `/avatar` fetch; otherwise VRChat's
+    /// OSCQuery service is looked up once over mDNS (≤ 2 s) and fetched.
+    pub fn refresh_catalog(self: &Arc<Self>) -> bool {
+        {
+            let mut last = self.catalog_poke.lock().unwrap();
+            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) {
+                return false;
+            }
+            *last = Some(Instant::now());
+        }
+        if self.running.lock().unwrap().is_some() && self.vrchat_http.read().unwrap().is_some() {
+            self.refresh_snapshot_later(Duration::ZERO);
+            return true;
+        }
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name("param-catalog".into())
+            .spawn(move || {
+                let Some(addr) = find_vrchat_oscquery(Duration::from_secs(2)) else { return };
+                let Some(v) = me.get_json(addr, "/avatar") else { return };
+                let id = oscquery::avatar_id(&v);
+                let params = oscquery::collect_params(&v);
+                me.catalog.listed(id.as_deref(), params.into_iter().map(|(n, t, _)| (n, t)), nemurixr_scripting::wall_ms());
+            })
+            .is_ok()
     }
 
     fn get_json(&self, addr: SocketAddr, path: &str) -> Option<serde_json::Value> {
@@ -335,6 +380,27 @@ impl OscInput {
 
 fn is_vrchat(fullname: &str) -> bool {
     fullname.to_lowercase().contains("vrchat")
+}
+
+/// VRChat's OSCQuery HTTP endpoint, looked up once over mDNS.
+fn find_vrchat_oscquery(timeout: Duration) -> Option<SocketAddr> {
+    let d = ServiceDaemon::new().ok()?;
+    let found = (|| {
+        let rx = d.browse(OSCJSON).ok()?;
+        let end = Instant::now() + timeout;
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(ServiceEvent::ServiceResolved(info)) if is_vrchat(info.get_fullname()) => {
+                    return Some(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), info.get_port()));
+                }
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+        None
+    })();
+    let _ = d.shutdown();
+    found
 }
 
 fn shutdown(r: Running) {
@@ -433,7 +499,7 @@ mod tests {
     fn input() -> (Arc<OscInput>, Arc<Mutex<Vec<Event>>>) {
         let got = Arc::new(Mutex::new(Vec::new()));
         let g = got.clone();
-        (OscInput::new(Arc::new(move |e| g.lock().unwrap().push(e))), got)
+        (OscInput::new(Arc::new(move |e| g.lock().unwrap().push(e)), Arc::new(ParamCatalog::in_memory())), got)
     }
 
     #[test]

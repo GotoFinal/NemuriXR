@@ -20,6 +20,7 @@ use serde::Serialize;
 
 use nemurixr_core::scripting::{NamedCommand, OscInputConfig, ScriptingConfig};
 use nemurixr_core::{SleepPhase, SleepTrigger};
+use nemurixr_scripting::catalog::{ParamCatalog, Suggestion};
 use nemurixr_scripting::chatbox::{self, Decision, Limiter};
 use nemurixr_scripting::settings::{self, Check, Declared, View};
 use nemurixr_scripting::{
@@ -78,6 +79,15 @@ fn trigger_str(t: SleepTrigger) -> &'static str {
         SleepTrigger::Schedule => "schedule",
         SleepTrigger::Detection => "detection",
     }
+}
+
+/// `<XDG state>/nemurixr/params.json`: every avatar parameter seen.
+fn catalog_path() -> PathBuf {
+    let base = std::env::var("XDG_STATE_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{}/.local/state", std::env::var("HOME").unwrap_or_default()));
+    PathBuf::from(base).join("nemurixr").join("params.json")
 }
 
 /// `<XDG config>/nemurixr/scripts`, next to config.json.
@@ -200,6 +210,8 @@ impl ScriptHost for AppHost {
         self.send_osc(&format!("{}{name}", nemurixr_scripting::oscquery::PARAMS_PREFIX), vec![arg]);
         // VRChat doesn't echo what it receives; remember what we set.
         self.osc_in.params.observe(name, value);
+        let ty = self.osc_in.params.get(name).map_or(value.param_type(), |(t, _)| t);
+        self.osc_in.catalog.seen(name, ty, nemurixr_scripting::wall_ms());
     }
 
     fn chatbox(&self, text: &str) -> bool {
@@ -307,6 +319,7 @@ impl Scripts {
     pub fn stop_all(&self) {
         self.manager.shutdown(Duration::from_millis(500));
         self.osc_in.stop();
+        self.osc_in.catalog.save(Duration::ZERO);
     }
 }
 
@@ -314,7 +327,7 @@ impl Scripts {
 /// supervisor (rescans once a second; OSC input runs while any script does).
 pub fn spawn(engine: Shared, api: SharedApi) -> Scripts {
     let cfg = engine.lock().unwrap().config.scripting.clone();
-    let osc_in = OscInput::new(Arc::new(emit));
+    let osc_in = OscInput::new(Arc::new(emit), Arc::new(ParamCatalog::load(catalog_path())));
     let host = Arc::new(AppHost {
         engine: engine.clone(),
         api,
@@ -348,6 +361,7 @@ pub fn spawn(engine: Shared, api: SharedApi) -> Scripts {
             } else {
                 o.stop();
             }
+            o.catalog.save(Duration::from_secs(30));
             // Once a second, or sooner for a debounced settings reload.
             let wait = m.next_reload().map_or(Duration::from_secs(1), |t| {
                 t.saturating_duration_since(Instant::now()).clamp(Duration::from_millis(20), Duration::from_secs(1))
@@ -421,6 +435,24 @@ pub fn scripts_set_commands(s: tauri::State<Scripts>, commands: Vec<NamedCommand
     let out = clean.clone();
     s.host.set_cfg(|c| c.commands = clean);
     out
+}
+
+/// The OSC tab's "Receiving from VRChat" card.
+#[derive(Serialize)]
+pub struct OscInputOverview {
+    osc_input: OscInputConfig,
+    osc_status: OscInputStatus,
+    /// Avatar parameters remembered for suggestions.
+    known_params: usize,
+}
+
+#[tauri::command]
+pub fn osc_input_overview(s: tauri::State<Scripts>) -> OscInputOverview {
+    OscInputOverview {
+        osc_input: s.host.cfg.read().unwrap().osc_input.clone(),
+        osc_status: s.osc_in.status(),
+        known_params: s.osc_in.catalog.len(),
+    }
 }
 
 #[tauri::command]
@@ -572,4 +604,24 @@ pub async fn scripts_press(s: tauri::State<'_, Scripts>, file: String, key: Stri
         return Err(format!("{file} has no button {key:?}"));
     }
     s.manager.control(&file, Control::Press(key))
+}
+
+// ---- avatar parameter suggestions ---------------------------------------------------
+
+#[derive(Serialize)]
+pub struct ParamSuggestions {
+    items: Vec<Suggestion>,
+    /// How many parameters are known in all.
+    known: usize,
+    /// A lookup of the current avatar's parameters started; ask again shortly.
+    refreshing: bool,
+}
+
+/// Avatar parameters matching `query` (see `catalog` for the matching rules),
+/// best first. Also refreshes the list from VRChat now and then.
+#[tauri::command]
+pub fn params_suggest(s: tauri::State<Scripts>, query: String, limit: Option<usize>) -> ParamSuggestions {
+    let refreshing = s.osc_in.refresh_catalog();
+    let cat = &s.osc_in.catalog;
+    ParamSuggestions { items: cat.suggest(&query, limit.unwrap_or(12).min(100)), known: cat.len(), refreshing }
 }

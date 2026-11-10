@@ -78,6 +78,9 @@ pub enum Kind {
     Choice {
         options: Vec<String>,
     },
+    /// An avatar parameter name (`""` = none). The Scripts tab suggests the
+    /// parameters it has seen.
+    Param,
     /// A list of strings (one per line in the Scripts tab).
     List,
     /// A `param_script` list (one line per entry), checked line by line.
@@ -240,7 +243,7 @@ fn allowed_fields(ty: &str) -> &'static [&'static str] {
     }
 }
 
-const TYPES: &str = "bool, number, string, choice, list, lines or button";
+const TYPES: &str = "bool, number, string, choice, param, list, lines or button";
 
 /// One `{ key = …, type = …, … }` entry. `key` is the map key in the map form.
 /// Returns the setting and its `on_change` / `on_click` function, if any.
@@ -366,6 +369,7 @@ fn parse_entry(t: &Table, map_key: Option<&str>) -> Result<(Setting, Option<Func
             }
             Kind::Choice { options }
         }
+        "param" => Kind::Param,
         "list" => Kind::List,
         "lines" => Kind::Lines,
         "button" => Kind::Button,
@@ -393,7 +397,7 @@ fn implicit_default(kind: &Kind) -> Json {
             };
             number_json(n, *integer)
         }
-        Kind::String { .. } => Json::String(String::new()),
+        Kind::String { .. } | Kind::Param => Json::String(String::new()),
         Kind::Choice { options } => Json::String(options[0].clone()),
         Kind::List | Kind::Lines => Json::Array(Vec::new()),
         Kind::Button => Json::Null,
@@ -495,6 +499,21 @@ pub fn validate(kind: &Kind, v: &Json) -> Result<Json, String> {
             }
             if has_control(s) {
                 return Err("must be a single line without control characters".into());
+            }
+            Ok(Json::String(s.to_string()))
+        }
+        Kind::Param => {
+            let s = v.as_str().ok_or("expected a parameter name")?;
+            if !s.is_empty() {
+                if s.len() > 128 {
+                    return Err("parameter names are at most 128 characters".into());
+                }
+                if s.starts_with('/') {
+                    return Err("just the parameter name, without /avatar/parameters/".into());
+                }
+                if let Some(c) = s.chars().find(|c| c.is_control() || c.is_whitespace() || "#*,?[]{}".contains(*c)) {
+                    return Err(format!("parameter names can't contain {c:?}"));
+                }
             }
             Ok(Json::String(s.to_string()))
         }
@@ -830,6 +849,19 @@ mod tests {
         let after = map(json!({ "name": "b", "slow": false }));
         assert_eq!(changed(&s, Some(&before), Some(&after)), vec![("name".to_string(), json!("b"))]);
         assert!(changed(&s, Some(&before), Some(&before)).is_empty());
+    }
+
+    #[test]
+    fn param_settings_hold_a_parameter_name() {
+        let s = schema(r#"return { { key = "p", type = "param", default = "EyeClosed" }, { key = "q", type = "param" } }"#).unwrap();
+        assert_eq!(s.settings[0].kind, Kind::Param);
+        assert_eq!(s.settings[1].default, json!(""), "empty = none");
+        assert_eq!(serde_json::to_value(&s).unwrap()[0]["type"], "param");
+        for bad in ["/avatar/parameters/X", "a b", "x#", "x*"] {
+            assert!(validate(&Kind::Param, &json!(bad)).is_err(), "{bad}");
+        }
+        assert!(validate(&Kind::Param, &json!("FT/v2/EyeClosed")).is_ok());
+        assert!(schema(r#"return { { key = "p", type = "param", default = "a b" } }"#).unwrap_err().contains("can't contain"));
     }
 
     #[test]

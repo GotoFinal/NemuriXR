@@ -6,6 +6,7 @@
   // `live = true`) save as you type and reach the running script in place.
   // Buttons call the running script's `on_click`.
   import { onDestroy, onMount } from "svelte";
+  import ParamInput from "$lib/components/ParamInput.svelte";
   import Toggle from "$lib/components/Toggle.svelte";
   import { scriptsCheckSettings, scriptsPress, scriptsSetSettings, scriptsSettings } from "$lib/scripting";
   import type { LineHint, SettingDef, SettingValue, SettingsCheck, SettingsUpdate, SettingsView } from "$lib/scripting";
@@ -289,6 +290,10 @@
                 value={texts[d.key]}
                 oninput={(e) => onText(d, e.currentTarget.value)}
               />
+            {:else if d.type === "param"}
+              <div class="param-wrap">
+                <ParamInput class="field param mono" value={texts[d.key]} placeholder="Parameter name" maxlength={128} oninput={(v) => onText(d, v)} />
+              </div>
             {:else if d.type === "choice"}
               <select class="field" value={current(d)} onchange={(e) => setValue(d, e.currentTarget.value)}>
                 {#each d.options ?? [] as o (o)}
@@ -413,6 +418,24 @@
   }
   .str {
     width: 240px;
+  }
+  .param-wrap {
+    display: flex;
+    width: 260px;
+  }
+  .param-wrap :global(input.param) {
+    height: 32px;
+    border-radius: var(--radius-s);
+    border: 1px solid hsl(var(--glass-border) / 0.1);
+    background: hsl(var(--glass-bg) / 0.5);
+    color: hsl(var(--foreground));
+    padding: 0 10px;
+    font-size: 13px;
+    font-family: var(--font-mono, ui-monospace, "JetBrains Mono", monospace);
+  }
+  .param-wrap :global(input.param:focus) {
+    outline: none;
+    border-color: hsl(var(--primary) / 0.6);
   }
   .area {
     display: block;

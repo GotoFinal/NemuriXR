@@ -4,10 +4,10 @@
 // value is converted to the parameter's real type (as reported by VRChat's
 // OSCQuery, or seen on OSC input).
 use mlua::Value;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// The type of an avatar parameter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParamType {
     Bool,

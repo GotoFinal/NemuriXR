@@ -14,9 +14,12 @@
 //! - [`param_script`] — the `name=value` / `#name` / `@sleep` parameter lists.
 //! - [`settings`] — per-script settings (`settings { … }`): schema, validation,
 //!   the values a script gets and the Scripts tab's view.
+//! - [`catalog`] — every avatar parameter seen (persisted), and the fuzzy
+//!   search behind parameter fields' suggestions.
 //! - [`params`], [`oscquery`], [`chatbox`] — helpers the desktop host uses for
 //!   OSC input, OSCQuery and the chatbox.
 
+pub mod catalog;
 pub mod chatbox;
 pub mod events;
 pub mod host;
