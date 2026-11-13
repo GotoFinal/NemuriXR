@@ -36,6 +36,9 @@ pub struct Config {
     /// Display color temperature and Bigscreen Beyond safety limits (global:
     /// not part of night profiles).
     pub headset: HeadsetConfig,
+    /// Turn controllers / trackers with a low battery off while asleep
+    /// (global: not part of night profiles; desktop-only).
+    pub device_power: DevicePowerConfig,
     /// Night profiles: named bundles of the social settings (who can join you,
     /// how your status follows the room, join sounds) to pick from at bedtime.
     pub profiles: Vec<NightProfile>,
@@ -232,6 +235,52 @@ pub struct BeyondSafetyConfig {
 impl Default for BeyondSafetyConfig {
     fn default() -> Self {
         Self { limit_fan_speed: true, limit_brightness: true, max_brightness: 150, overdrive_fan_safety: true }
+    }
+}
+
+// ---- Low battery: controllers / trackers off while asleep -----------------
+
+/// While you sleep, turn off the wireless controllers and trackers whose
+/// battery is low: at `battery_percent` once you have been asleep for
+/// `min_sleep_minutes`, and at `critical_percent` at any time while asleep.
+/// See `crate::device_power` for the rules and the ranges. Needs the NemuriXR
+/// Monado build (libmonado 1.16). Off by default.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DevicePowerConfig {
+    pub enabled: bool,
+    /// Turn off hand controllers.
+    pub controllers: bool,
+    /// Turn off body trackers.
+    pub trackers: bool,
+    /// A battery at or below this percent is low (1–50): the device is turned
+    /// off once you have been asleep for `min_sleep_minutes`.
+    pub battery_percent: u8,
+    /// A battery at or below this percent is turned off without waiting for
+    /// `min_sleep_minutes` (0–50; 0 = never before the delay; never above
+    /// `battery_percent`).
+    pub critical_percent: u8,
+    /// A low device is left on until you have been asleep this many minutes
+    /// (0–720; 0 = as soon as a battery is low).
+    pub min_sleep_minutes: u32,
+    /// Devices that are turned off keep their last pose for the game (Monado's
+    /// "hold pose when off"), so your avatar stays as it was. Off = they are
+    /// reported untracked and the game takes over. Monado's mode is set to
+    /// this right before a device is turned off.
+    pub hold_pose: bool,
+}
+
+impl Default for DevicePowerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            controllers: true,
+            trackers: true,
+            battery_percent: crate::device_power::DEFAULT_BATTERY_PERCENT,
+            critical_percent: crate::device_power::DEFAULT_CRITICAL_PERCENT,
+            min_sleep_minutes: crate::device_power::DEFAULT_MIN_SLEEP_MINUTES,
+            hold_pose: true,
+        }
     }
 }
 
@@ -1069,6 +1118,7 @@ impl Default for Config {
             safety_net: SafetyNetConfig::default(),
             performance: PerformanceConfig::default(),
             headset: HeadsetConfig::default(),
+            device_power: DevicePowerConfig::default(),
             profiles: Vec::new(),
             scripting: crate::scripting::ScriptingConfig::default(),
         }

@@ -216,6 +216,36 @@ export interface HeadsetConfig {
   cct_on_sleep: number | null;
   beyond: BeyondSafetyConfig;
 }
+/** Low battery: turn controllers / trackers off while asleep. Global (not in night profiles). */
+export interface DevicePowerConfig {
+  enabled: boolean;
+  controllers: boolean;
+  trackers: boolean;
+  battery_percent: number; // low at or below this (off after the delay), 1–50
+  critical_percent: number; // off without waiting for the delay, 0–50 (0 = never)
+  min_sleep_minutes: number; // a low device stays on this long in the Sleep phase, 0–720
+  hold_pose: boolean; // devices that are off keep their last pose for the game
+}
+export type DevicePowerStatus = "ready" | "not_running" | "unsupported" | "no_monado";
+/** A device with a battery, or one Monado can turn off. */
+export interface PowerDevice {
+  name: string;
+  serial: string;
+  kind: "controller" | "tracker" | null;
+  connected: boolean;
+  can_power_off: boolean;
+  battery_percent: number | null;
+  charging: boolean;
+  /** Would be turned off with the saved settings once asleep long enough. */
+  low: boolean;
+  /** Would be turned off as soon as you are asleep. */
+  critical: boolean;
+}
+export interface DevicePowerOverview {
+  status: DevicePowerStatus;
+  detail: string | null;
+  devices: PowerDevice[];
+}
 export interface Config {
   block_game_input: boolean;
   auto_launch_overlay: boolean;
@@ -231,6 +261,7 @@ export interface Config {
   safety_net: SafetyNetConfig;
   performance: PerformanceConfig;
   headset: HeadsetConfig;
+  device_power: DevicePowerConfig;
   profiles: NightProfile[];
 }
 

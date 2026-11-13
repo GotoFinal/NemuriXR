@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Config, Friend, InviteMessage, LoginOutcome, LoginStatus, QuickSet, ReplyCheck, ReplyTarget, SleepPhase, State } from "./types";
+import type { Config, DevicePowerOverview, Friend, InviteMessage, LoginOutcome, LoginStatus, QuickSet, ReplyCheck, ReplyTarget, SleepPhase, State } from "./types";
 
 export const getConfig = () => invoke<Config>("get_config");
 export const setConfig = (config: Config) => invoke("set_config", { config });
@@ -18,6 +18,10 @@ export const testSleepingPose = (which: "back" | "front" | "left" | "right") =>
 export const launchOverlay = () => invoke<boolean>("launch_overlay");
 /** Quick controls (brightness / fan / color temperature); rejects out-of-range values. */
 export const quickSet = (values: QuickSet) => invoke("quick_set", { values });
+/** Controllers / trackers with their batteries, and whether Monado can turn them off. */
+export const devicePowerOverview = () => invoke<DevicePowerOverview>("device_power_overview");
+/** Turn one device off now (rejects with the reason when it can't be). */
+export const devicePowerOff = (serial: string) => invoke("device_power_off", { serial });
 
 // Version + updates
 export interface UpdateInfo {

@@ -23,6 +23,7 @@ use nemurixr_core::{Config, SleepPhase, SleepPosition, SleepTrigger, State};
 
 mod audio;
 mod brightness;
+mod device_power;
 mod display_gain;
 mod osc;
 mod osc_input;
@@ -78,6 +79,9 @@ pub(crate) struct Engine {
     friends: Option<Vec<Friend>>,
     /// The currently-ringing wake-up alarm, if any (dropping it stops the sound).
     alarm: Option<sound::Alarm>,
+    /// When the current Sleep phase began (`None` in any other phase): the
+    /// low-battery power-off counts its delay from here.
+    sleep_started: Option<Instant>,
     /// Per-phase render scale / fps cap / refresh rate via vrctl.
     perf: perf::Perf,
     /// Quick controls (brightness / fan / color temperature) + the libmonado
@@ -108,6 +112,7 @@ impl Engine {
             last_position: SleepPosition::Upright,
             friends: None,
             alarm: None,
+            sleep_started: None,
             perf: perf::Perf::spawn(),
             quick: quick::Quick::new(),
         }
@@ -295,6 +300,7 @@ impl Engine {
             return;
         }
         self.state.sleep_phase = phase;
+        self.sleep_started = (phase == SleepPhase::Sleep).then(Instant::now);
         log::info!("sleep phase -> {phase:?} ({_trigger:?})");
         // A genuine phase change silences any ringing wake-up alarm.
         self.stop_alarm();
@@ -762,6 +768,8 @@ pub fn run() {
     schedule::spawn(engine.clone());
     // Color temperature: (re)apply on Monado (re)connect / headset plug-in.
     quick::spawn_monitor(engine.clone());
+    // Low battery: turn controllers / trackers off while asleep.
+    device_power::spawn(engine.clone());
 
     // VRChat account: validate any restored session in the background.
     let vrc: SharedApi = Arc::new(Mutex::new(Api::new()));
@@ -871,6 +879,8 @@ pub fn run() {
             beyond_rule_text,
             install_beyond_rule,
             quick::quick_set,
+            device_power::device_power_overview,
+            device_power::device_power_off,
             vrchat_login,
             vrchat_verify_2fa,
             vrchat_logout,

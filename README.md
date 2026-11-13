@@ -25,6 +25,7 @@ NemuriXR can notice when you're heading to sleep in VR and handles the things yo
 - **⏰ Wake-up**: wake automatically at a set time with an optional alarm sound, independent of the sleep schedule, so you can use one without the other.
 - **🔆 Brightness & fans**: ease the panel brightness and fan speed down as you settle in, with smooth fades. Native control for the **Bigscreen Beyond**; other Monado headsets dim through libmonado.
 - **⚡ Performance**: lower the render resolution, frame rate and optionally the refresh rate while you sleep, and put them back when you wake, through the `vrctl` helper CLI. Off by default.
+- **🔋 Low battery power-off**: while you sleep, turn off the controllers and trackers whose battery is low, so they aren't run flat overnight. Off by default.
 - **🔊 Audio volume**: lower your output volume and mute your mic per phase. It finds the device VRChat is actually playing through and adjusts that one, falling back to your default device.
 - **🎮 VRChat, hands-free**:
   - Join/leave **notification sounds** and a live player count, read straight from the game log.
@@ -51,6 +52,7 @@ NemuriXR has two parts that share one configuration:
 - **Linux** with a **Monado**-based OpenXR runtime (for example, set up with Envision).
 - **PipeWire / PulseAudio** (`pactl`) for the audio features.
 - **`vrctl`** for the Performance feature (optional).
+- A Monado with **libmonado 1.16** (`mnd_root_power_off_device`) for the low battery power-off (optional).
 - A **Bigscreen Beyond** for fan control and native brightness (optional) other headsets still dim via libmonado.
 - **VRChat** via Steam/Proton for the VRChat features.
 

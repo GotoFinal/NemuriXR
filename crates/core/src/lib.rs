@@ -7,9 +7,11 @@
 //! - [`perf`] — planning the per-phase `vrctl` performance changes.
 //! - [`scripting`] — settings for the sandboxed event scripts.
 //! - [`color_temperature`] — Kelvin → RGB display gains (OyasumiVR's curve).
+//! - [`device_power`] — when a low controller / tracker is turned off while asleep.
 
 pub mod color_temperature;
 pub mod config;
+pub mod device_power;
 pub mod ipc;
 pub mod perf;
 pub mod scripting;

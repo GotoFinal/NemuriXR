@@ -123,6 +123,12 @@ fn load(spec: &LibSpec) -> Result<(Library, PathBuf), String> {
     }
 }
 
+/// The active runtime's libmonado, loaded (and where it was found), for the
+/// other modules that call it directly (`device_power`).
+pub(crate) fn open_libmonado() -> Result<(Library, PathBuf), String> {
+    load(&lib_spec()?)
+}
+
 /// libmonado's entry points we use. The fn pointers stay valid while `_lib`
 /// is alive (it lives as long as this struct).
 struct Api {
