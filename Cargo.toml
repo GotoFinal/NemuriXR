@@ -16,3 +16,8 @@ anyhow = "1"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# libmonado 1.18 IO modes (mnd_root_set_client_io_modes): the bindings are in
+# the WayVR fork's vendored copy of libmonado-rs.
+[patch."https://github.com/wayvr-org/libmonado-rs.git"]
+libmonado = { git = "https://github.com/GotoFinal/wayvr.git", rev = "02be429849e352427be7801fb8ed820c64772cea" }

@@ -546,7 +546,7 @@ dependencies = [
 [[package]]
 name = "libmonado"
 version = "1.6.0"
-source = "git+https://github.com/wayvr-org/libmonado-rs.git?rev=6f66b26930c24a8a2fc57ddcd85704784894c750#6f66b26930c24a8a2fc57ddcd85704784894c750"
+source = "git+https://github.com/GotoFinal/wayvr.git?rev=02be429849e352427be7801fb8ed820c64772cea#02be429849e352427be7801fb8ed820c64772cea"
 dependencies = [
  "dlopen2",
  "flagset",
