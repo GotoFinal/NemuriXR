@@ -36,7 +36,7 @@ pub use events::{Event, EventKind, Stamped};
 pub use host::{Me, MyStatus, Player, ScriptHost};
 pub use log_buffer::{LogBuffer, LogLine};
 pub use manager::{ScriptInfo, ScriptManager, ScriptStatus};
-pub use runtime::{Control, Limits, Outcome, ScriptRunner};
+pub use runtime::{Control, Limits, Outcome, ScriptAlert, ScriptRunner};
 pub use value::{OscValue, ParamType};
 
 /// Why a handler stopped early (never a script bug).

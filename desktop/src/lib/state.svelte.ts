@@ -2,6 +2,8 @@
 // IPC bridge; edits flow back via `save()` (debounced).
 import { getConfig, setConfig, getState, setPhase, stopAlarm, vrchatStatus, vrchatFriends, vrchatRefreshFriends, beyondStatus, appVersion, checkUpdate } from "./api";
 import type { BeyondStatus, UpdateInfo } from "./api";
+import { scriptsAlerts } from "./scripting";
+import type { ScriptAlert } from "./scripting";
 import type { Config, Friend, LoginStatus, SleepPhase, State } from "./types";
 
 const ls = typeof localStorage !== "undefined" ? localStorage : null;
@@ -30,6 +32,7 @@ export const app = $state<{
   update: UpdateInfo | null;
   /** A section another view asked to open ({ tab, section }); the page shell consumes it. */
   navRequest: { tab: string; section?: string } | null;
+  scriptAlerts: ScriptAlert[];
 }>({
   config: null,
   state: null,
@@ -41,6 +44,7 @@ export const app = $state<{
   version: "",
   update: null,
   navRequest: null,
+  scriptAlerts: [],
 });
 
 /** Ask the page shell to show a tab (and sub-section) — e.g. a "Save as profile" link. */
@@ -177,6 +181,11 @@ async function tick() {
     app.vrchatLogin = await vrchatStatus();
   } catch {
     app.connected = false;
+  }
+  try {
+    app.scriptAlerts = await scriptsAlerts();
+  } catch {
+    // keep the last known alerts rather than hiding them on one failed poll
   }
 }
 

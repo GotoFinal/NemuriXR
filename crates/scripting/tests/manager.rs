@@ -90,6 +90,10 @@ fn enable_disable_reload_and_errors() {
     assert!(info(&m, file).last_error.unwrap().contains("compile error"));
     m.tick();
     assert_eq!(info(&m, file).status, ScriptStatus::Error, "not retried while unchanged");
+    let failures = m.alerts();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!((failures[0].file.as_str(), failures[0].key.as_str()), (file, ""));
+    assert!(failures[0].text.contains("compile error"));
 
     // Fixed, but errors on every event → stopped and switched off.
     std::fs::write(dir.join(file), r#"on("player_joined", function(p) error("nope") end)"#).unwrap();
@@ -102,11 +106,13 @@ fn enable_disable_reload_and_errors() {
     assert!(!i.enabled, "auto-disabled");
     assert!(i.last_error.unwrap().contains("nope"));
     assert_eq!(*host.disabled.lock().unwrap(), [file.to_string()]);
+    assert!(m.alerts().iter().any(|a| a.file == file && a.text.contains("nope")), "still reported while auto-disabled");
 
     // Re-enabling retries.
     std::fs::write(dir.join(file), r#"log("ok")"#).unwrap();
     host.enabled.lock().unwrap().insert(file.into(), true);
     assert!(wait_status(&m, file, ScriptStatus::Running));
+    assert!(m.alerts().is_empty());
 
     // Disabled → stopped; removed → gone.
     host.enabled.lock().unwrap().insert(file.into(), false);
@@ -114,6 +120,29 @@ fn enable_disable_reload_and_errors() {
     std::fs::remove_file(dir.join(file)).unwrap();
     m.tick();
     assert!(m.list().is_empty());
+}
+
+#[test]
+fn script_alerts_are_listed_until_the_script_stops() {
+    let dir = temp_dir("alerts");
+    std::fs::create_dir_all(&dir).unwrap();
+    let host = MockHost::new();
+    host.enabled.lock().unwrap().insert("a.lua".into(), true);
+    let m = ScriptManager::new(dir.clone(), host.clone(), Limits::default());
+    std::fs::write(dir.join("a.lua"), r#"alert("sign_in", "Not signed in")"#).unwrap();
+    assert!(wait_status(&m, "a.lua", ScriptStatus::Running));
+    assert!(wait_for(Duration::from_secs(5), || !m.alerts().is_empty()));
+    let alerts = m.alerts();
+    assert_eq!(
+        alerts.iter().map(|a| (a.file.as_str(), a.key.as_str(), a.text.as_str())).collect::<Vec<_>>(),
+        [("a.lua", "sign_in", "Not signed in")]
+    );
+    assert_eq!(info(&m, "a.lua").alerts, alerts);
+
+    // Switched off by the user: neither its alerts nor a failure are shown.
+    host.enabled.lock().unwrap().insert("a.lua".into(), false);
+    assert!(wait_status(&m, "a.lua", ScriptStatus::Stopped));
+    assert!(m.alerts().is_empty());
 }
 
 #[test]

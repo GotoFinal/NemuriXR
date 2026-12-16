@@ -669,3 +669,46 @@ fn stopping_restores_remembered_parameters() {
     assert_eq!(h.outcome(), Some(Outcome::Stopped));
     assert_eq!(h.host.sends(), ["A=true", "A=false"]);
 }
+
+#[test]
+fn alerts_are_raised_updated_and_cleared() {
+    let h = Harness::start(
+        r##"
+        alert("sign_in", "Signed out")
+        alert("sign_in", "Signed out")
+        alert("other", "x")
+        on("player_joined", function(p)
+            alert("sign_in", "  Still signed out  ")
+            clear_alert("other")
+            alert("never_raised", nil)
+            local ok, err = pcall(alert, "", "no key")
+            log(`empty key: {err}`)
+            for i = 1, 6 do alert("k" .. i, "t") end
+            alert(string.rep("a", 64), string.rep("é", 400))
+            ok, err = pcall(alert, "k8", "t")
+            log(`ninth: {err}`)
+        end)
+        "##,
+    );
+    let keys = |h: &Harness| h.runner.alerts().into_iter().map(|a| (a.key, a.text)).collect::<Vec<_>>();
+    assert_eq!(keys(&h), [("other".into(), "x".into()), ("sign_in".into(), "Signed out".into())]);
+    assert_eq!(h.logs().iter().filter(|l| *l == "alert: Signed out").count(), 1, "unchanged text isn't logged again");
+    let first = h.runner.alerts()[1].clone();
+    assert_eq!(first.file, "test.lua");
+
+    h.host.advance(5000);
+    h.emit(joined("a", "usr_a"));
+    assert!(h.wait_log("ninth:"), "{:?} {:?}", h.logs(), h.errors());
+    assert!(h.has_log("alert(): the key must be 1–64 characters"), "{:?}", h.logs());
+    assert!(h.has_log("alert(): at most 8 alerts at a time"), "{:?}", h.logs());
+    assert!(h.has_log("alert cleared: x"));
+    assert!(!h.has_log("never_raised"));
+    let alerts = h.runner.alerts();
+    let sign_in = alerts.iter().find(|a| a.key == "sign_in").unwrap();
+    assert_eq!((sign_in.text.as_str(), sign_in.since_ms), ("Still signed out", first.since_ms));
+    assert!(alerts.iter().all(|a| a.text.chars().count() <= 300));
+    assert_eq!(alerts.len(), 8);
+
+    h.runner.stop();
+    assert!(h.runner.alerts().is_empty());
+}

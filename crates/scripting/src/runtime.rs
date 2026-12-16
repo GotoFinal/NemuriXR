@@ -34,7 +34,7 @@
 // stopped and switched off.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -43,6 +43,7 @@ use std::time::{Duration, Instant};
 
 use mlua::chunk::ChunkMode;
 use mlua::{FromLuaMulti, Function, IntoLuaMulti, Lua, LuaOptions, StdLib, Table, Value, Variadic, VmState};
+use serde::Serialize;
 
 use crate::events::{EventKind, Stamped};
 use crate::host::ScriptHost;
@@ -127,6 +128,21 @@ pub enum Control {
     /// the script's settings table and call its `on_change(new, old, cfg)`.
     Set { key: String, value: serde_json::Value },
 }
+
+/// A problem a script reported with `alert(key, text)`. The app shows it
+/// prominently until the script clears it or stops.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ScriptAlert {
+    pub file: String,
+    pub key: String,
+    pub text: String,
+    /// When the script first raised this key (a changed text keeps it).
+    pub since_ms: i64,
+}
+
+const MAX_ALERTS_PER_SCRIPT: usize = 8;
+const MAX_ALERT_KEY_CHARS: usize = 64;
+const MAX_ALERT_TEXT_CHARS: usize = 300;
 
 type Token = Arc<AtomicBool>;
 
@@ -254,6 +270,8 @@ struct Shared {
     /// What the top level declared (`None` until it has finished, or has
     /// called `settings`).
     declared: Mutex<Option<Declared>>,
+    /// Raised with `alert`, by key.
+    alerts: Mutex<BTreeMap<String, ScriptAlert>>,
 }
 
 impl Shared {
@@ -338,6 +356,34 @@ impl Ctx {
             msg.push_str(&format!(" (repeated {suppressed} more times)"));
         }
         self.warn(msg);
+    }
+
+    /// `alert(key, text)`: logged only when the text changes, since scripts
+    /// typically re-raise the same alert on every check.
+    fn raise_alert(&self, key: String, text: &str) -> mlua::Result<()> {
+        check_alert_key(&key)?;
+        let text: String = text.trim().chars().take(MAX_ALERT_TEXT_CHARS).collect();
+        let mut alerts = self.shared.alerts.lock().unwrap();
+        let since_ms = match alerts.get(&key) {
+            Some(a) if a.text == text => return Ok(()),
+            Some(a) => a.since_ms,
+            None if alerts.len() >= MAX_ALERTS_PER_SCRIPT => {
+                return Err(runtime_err(format!("alert(): at most {MAX_ALERTS_PER_SCRIPT} alerts at a time")));
+            }
+            None => self.host.now_ms(),
+        };
+        let file = self.shared.name.clone();
+        alerts.insert(key.clone(), ScriptAlert { file, key, text: text.clone(), since_ms });
+        drop(alerts);
+        self.warn(format!("alert: {text}"));
+        Ok(())
+    }
+
+    fn clear_alert(&self, key: &str) {
+        let removed = self.shared.alerts.lock().unwrap().remove(key);
+        if let Some(a) = removed {
+            self.info(format!("alert cleared: {}", a.text));
+        }
     }
 
     fn stopping(&self) -> bool {
@@ -775,6 +821,13 @@ fn check_param_name(name: &str) -> mlua::Result<()> {
 }
 
 /// A Lua value's type name, for error messages.
+fn check_alert_key(key: &str) -> mlua::Result<()> {
+    if key.is_empty() || key.chars().count() > MAX_ALERT_KEY_CHARS {
+        return Err(runtime_err(format!("alert(): the key must be 1–{MAX_ALERT_KEY_CHARS} characters")));
+    }
+    Ok(())
+}
+
 fn type_name(v: &Value) -> &'static str {
     match v {
         Value::Integer(_) => "number",
@@ -1126,6 +1179,19 @@ fn register_api(lua: &Lua, g: &Table, sc: &Rc<Ctx>) -> mlua::Result<()> {
             Ok(false)
         }
     })?;
+
+    // --- alerts ---
+    host_fn(lua, g, sc, "alert", |_, s, (key, text): (String, Option<String>)| match text {
+        Some(t) if !t.trim().is_empty() => s.raise_alert(key, &t),
+        _ => {
+            s.clear_alert(&key);
+            Ok(())
+        }
+    })?;
+    host_fn(lua, g, sc, "clear_alert", |_, s, key: String| {
+        s.clear_alert(&key);
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -1166,6 +1232,7 @@ impl ScriptRunner {
             stop: AtomicBool::new(false),
             subscribed: AtomicU32::new(0),
             declared: Mutex::new(None),
+            alerts: Mutex::new(BTreeMap::new()),
         });
         let outcome = Arc::new(Mutex::new(None));
         let (sh, o) = (shared.clone(), outcome.clone());
@@ -1241,6 +1308,15 @@ impl ScriptRunner {
     /// run or the top level has finished (or failed).
     pub fn declared(&self) -> Option<Declared> {
         self.shared.declared.lock().unwrap().clone()
+    }
+
+    /// What the script has raised with `alert`; none once it is stopping or
+    /// has stopped (nothing is left to clear them).
+    pub fn alerts(&self) -> Vec<ScriptAlert> {
+        if self.shared.stop.load(Ordering::SeqCst) || self.outcome().is_some() {
+            return Vec::new();
+        }
+        self.shared.alerts.lock().unwrap().values().cloned().collect()
     }
 
     /// Ask the script to stop (returns at once; the thread winds down after

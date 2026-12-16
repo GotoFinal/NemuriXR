@@ -225,6 +225,9 @@
           {#if s.last_error}
             <pre class="lasterr">{s.last_error}</pre>
           {/if}
+          {#each s.alerts as a (a.key)}
+            <p class="lasterr">⚠ {a.text}</p>
+          {/each}
           {#if settingsFor === s.file}
             {#key s.file}
               <ScriptSettings file={s.file} running={s.status === "running"} />

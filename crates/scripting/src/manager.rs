@@ -23,7 +23,7 @@ use serde::Serialize;
 use crate::events::{Event, EventKind, Stamped};
 use crate::host::ScriptHost;
 use crate::log_buffer::LogBuffer;
-use crate::runtime::{Control, Limits, Outcome, ScriptRunner};
+use crate::runtime::{Control, Limits, Outcome, ScriptAlert, ScriptRunner};
 use crate::settings::Declared;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -42,6 +42,8 @@ pub struct ScriptInfo {
     pub status: ScriptStatus,
     pub last_error: Option<String>,
     pub started_at_ms: Option<i64>,
+    /// Raised with `alert` and not cleared yet.
+    pub alerts: Vec<ScriptAlert>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -60,6 +62,9 @@ struct Entry {
     failed_sig: Option<FileSig>,
     was_enabled: bool,
     started_at_ms: Option<i64>,
+    failed_at_ms: Option<i64>,
+    /// Switched off by the repeated-error limit, not by the user.
+    auto_disabled: bool,
     /// What this file version's top level declared (last run or dry run).
     declared: Option<(FileSig, Declared)>,
 }
@@ -204,9 +209,11 @@ impl ScriptManager {
                 e.status = Some(ScriptStatus::Error);
                 e.last_error = Some(message);
                 e.failed_sig = e.sig;
+                e.failed_at_ms = Some(crate::wall_ms());
                 if disabled {
                     self.host.disable_script(name);
                     e.was_enabled = false;
+                    e.auto_disabled = true;
                 }
             }
         }
@@ -225,6 +232,8 @@ impl ScriptManager {
             }
         };
         e.last_error = None;
+        e.failed_at_ms = None;
+        e.auto_disabled = false;
         e.status = Some(ScriptStatus::Running);
         e.started_at_ms = Some(crate::wall_ms());
         e.run = Some(ScriptRunner::start(name, source, self.host.clone(), self.limits.clone(), self.log.clone()));
@@ -235,6 +244,7 @@ impl ScriptManager {
         e.status = Some(ScriptStatus::Error);
         e.last_error = Some(message);
         e.failed_sig = Some(sig);
+        e.failed_at_ms = Some(crate::wall_ms());
     }
 
     /// Keep what the running script declared for its file version.
@@ -370,7 +380,31 @@ impl ScriptManager {
                 status,
                 last_error: e.last_error.clone(),
                 started_at_ms: e.run.as_ref().and(e.started_at_ms),
+                alerts: e.run.as_ref().map(ScriptRunner::alerts).unwrap_or_default(),
             });
+        }
+        out
+    }
+
+    /// What needs the user's attention: the alerts of running scripts, and
+    /// scripts that should be running but failed (or that the repeated-error
+    /// limit switched off). A failure has an empty `key`.
+    pub fn alerts(&self) -> Vec<ScriptAlert> {
+        let mut entries = self.entries.lock().unwrap();
+        let mut out = Vec::new();
+        for (name, e) in entries.iter_mut() {
+            self.reap(name, e);
+            if let Some(r) = &e.run {
+                out.extend(r.alerts());
+            }
+            if e.status == Some(ScriptStatus::Error) && (e.auto_disabled || self.host.script_enabled(name)) {
+                out.push(ScriptAlert {
+                    file: name.clone(),
+                    key: String::new(),
+                    text: e.last_error.clone().unwrap_or_else(|| "failed".into()),
+                    since_ms: e.failed_at_ms.unwrap_or_default(),
+                });
+            }
         }
         out
     }

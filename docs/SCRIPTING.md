@@ -33,7 +33,8 @@ reload, edit a script in place, or change its [settings](#settings).
 - A script that **fails to compile** shows the error and is retried when the
   file changes (or on Reload).
 - A script that **errors repeatedly** (5 errors within 5 minutes) is stopped,
-  switched off, and its last error is shown.
+  switched off, and its last error is shown — also in the red banner on every
+  tab, as is any switched-on script that failed to start.
 - The folder is created (empty) on first run. Scripts are never copied in for
   you; see [the example](#example-react-to-arrivals) to start from.
 
@@ -107,6 +108,8 @@ values are `nil`.
 | `is_favorite(user_id, group)` | boolean | Is the user in your VRChat favourites? `group`: `"friend"` = any favourite-friend group, or a group's name (`"group_0"`) or display name. Uses NemuriXR's existing VRChat sign-in; the list is cached ~6 h and fetched through the app's rate limiter. `false` when signed out (or `user_id` is `nil`). Scripts never see your password or session. |
 | `my_status()` | table | `{ status, description }` of your VRChat account (`"join me"`, `"active"`, `"ask me"`, `"busy"`), refreshed at most every ~2 s; empty strings when signed out. |
 | `run_command(name)` | boolean | Start a command **you defined** under *Scripts → Commands for scripts* (run with `sh -c`). Scripts can only pick a name; they never supply a command line. At most once per second per name. `false` if there's no such command. |
+| `alert(key, text)` | | Report a problem the user must not miss (e.g. "not signed in to VRChat, protection is off"): it shows in a red banner on every tab of the app, and on the script's row in the Scripts tab, until the script clears it or stops. Calling it again with the same `key` replaces the text (logged only when the text changes, so re-raising it on every check is fine). `text` `nil` or empty clears it. Keys are 1–64 characters, text is cut to 300; at most 8 alerts per script. |
+| `clear_alert(key)` | | Clear an alert (nothing happens if it isn't raised). |
 
 Globals you assign (`count = 0`) belong to your script; `_G` is your script's
 global table. Built-in names can be shadowed (`string = …`) but not changed for

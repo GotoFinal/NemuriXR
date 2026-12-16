@@ -881,6 +881,7 @@ pub fn run() {
             vrchat_reply_check,
             vrchat_update_message,
             script_host::scripts_overview,
+            script_host::scripts_alerts,
             script_host::scripts_set_enabled,
             script_host::scripts_set_master,
             script_host::scripts_set_commands,

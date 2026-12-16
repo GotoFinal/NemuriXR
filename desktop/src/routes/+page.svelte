@@ -5,6 +5,7 @@
   import TitleBar from "$lib/components/TitleBar.svelte";
   import StatusBar from "$lib/components/StatusBar.svelte";
   import AlarmBanner from "$lib/components/AlarmBanner.svelte";
+  import ScriptAlertBanner from "$lib/components/ScriptAlertBanner.svelte";
   import UpdateBanner from "$lib/components/UpdateBanner.svelte";
   import BeyondRuleModal from "$lib/components/BeyondRuleModal.svelte";
   import VrchatLive from "$lib/components/VrchatLive.svelte";
@@ -97,6 +98,7 @@
 <div class="app">
   <TitleBar {active} tabs={tabs.map((t) => ({ id: t.id, label: t.label }))} onChange={(id) => (active = id)} />
   <AlarmBanner />
+  <ScriptAlertBanner />
   <UpdateBanner />
   <main class="main">
     {#if sections.length}

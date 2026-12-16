@@ -10,6 +10,15 @@ export interface ScriptInfo {
   status: ScriptStatus;
   last_error: string | null;
   started_at_ms: number | null;
+  alerts: ScriptAlert[];
+}
+
+/** Raised by a script with `alert(key, text)`; an empty key = the script itself failed. */
+export interface ScriptAlert {
+  file: string;
+  key: string;
+  text: string;
+  since_ms: number;
 }
 
 export interface NamedCommand {
@@ -52,6 +61,7 @@ export interface LogLine {
 }
 
 export const scriptsOverview = () => invoke<ScriptsOverview>("scripts_overview");
+export const scriptsAlerts = () => invoke<ScriptAlert[]>("scripts_alerts");
 export const scriptsSetEnabled = (file: string, enabled: boolean) => invoke("scripts_set_enabled", { file, enabled });
 export const scriptsSetMaster = (enabled: boolean) => invoke("scripts_set_master", { enabled });
 export const scriptsSetCommands = (commands: NamedCommand[]) => invoke<NamedCommand[]>("scripts_set_commands", { commands });

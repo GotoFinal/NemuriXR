@@ -24,8 +24,8 @@ use nemurixr_scripting::catalog::{ParamCatalog, Suggestion};
 use nemurixr_scripting::chatbox::{self, Decision, Limiter};
 use nemurixr_scripting::settings::{self, Check, Declared, View};
 use nemurixr_scripting::{
-    Control, Event, EventKind, Limits, LogLine, Me, MyStatus, OscValue, ParamType, Player, ScriptHost, ScriptInfo,
-    ScriptManager,
+    Control, Event, EventKind, Limits, LogLine, Me, MyStatus, OscValue, ParamType, Player, ScriptAlert, ScriptHost,
+    ScriptInfo, ScriptManager,
 };
 
 use crate::osc_input::{OscInput, OscInputStatus};
@@ -411,6 +411,12 @@ pub fn scripts_overview(s: tauri::State<Scripts>) -> ScriptsOverview {
         osc_status: s.osc_in.status(),
         signed_in: s.host.signed_in(),
     }
+}
+
+/// For the banner on every tab (polled with the state).
+#[tauri::command]
+pub fn scripts_alerts(s: tauri::State<Scripts>) -> Vec<ScriptAlert> {
+    s.manager.alerts()
 }
 
 #[tauri::command]
