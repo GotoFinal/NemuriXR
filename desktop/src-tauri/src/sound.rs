@@ -10,6 +10,8 @@ use std::time::Duration;
 const JOIN_OGG: &[u8] = include_bytes!("../sounds/join.ogg");
 const LEAVE_OGG: &[u8] = include_bytes!("../sounds/leave.ogg");
 const ALARM_OGG: &[u8] = include_bytes!("../sounds/alarm.ogg");
+const GUARD_START_OGG: &[u8] = include_bytes!("../sounds/guard_start.ogg");
+const GUARD_DONE_OGG: &[u8] = include_bytes!("../sounds/guard_done.ogg");
 
 fn cache_dir() -> PathBuf {
     let base = std::env::var("XDG_CACHE_HOME")
@@ -26,6 +28,8 @@ fn default_path(kind: &str) -> PathBuf {
     let (name, bytes): (&str, &[u8]) = match kind {
         "leave" => ("leave.ogg", LEAVE_OGG),
         "alarm" => ("alarm.ogg", ALARM_OGG),
+        "guard_start" => ("guard_start.ogg", GUARD_START_OGG),
+        "guard_done" => ("guard_done.ogg", GUARD_DONE_OGG),
         _ => ("join.ogg", JOIN_OGG),
     };
     let path = dir.join(name);
@@ -38,15 +42,28 @@ fn default_path(kind: &str) -> PathBuf {
 /// Spawn a background player for `path`, returning its child handle. Tries the
 /// available players in order (pw-play → paplay → ffplay).
 fn spawn_player(path: &Path) -> Option<Child> {
+    spawn_player_at(path, None)
+}
+
+/// Like `spawn_player`, at `volume` (0–1) of the stream's full volume if given.
+fn spawn_player_at(path: &Path, volume: Option<f32>) -> Option<Child> {
     let p = path.to_string_lossy().to_string();
-    let players: [(&str, &[&str]); 3] = [
-        ("pw-play", &[]),
-        ("paplay", &[]),
-        ("ffplay", &["-nodisp", "-autoexit", "-loglevel", "quiet"]),
+    let v = volume.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 });
+    let players: [(&str, Vec<String>); 3] = [
+        ("pw-play", v.map(|v| vec![format!("--volume={v:.3}")]).unwrap_or_default()),
+        ("paplay", v.map(|v| vec![format!("--volume={}", (v * 65536.0).round() as u32)]).unwrap_or_default()),
+        (
+            "ffplay",
+            ["-nodisp", "-autoexit", "-loglevel", "quiet"]
+                .iter()
+                .map(|s| s.to_string())
+                .chain(v.into_iter().flat_map(|v| ["-volume".to_string(), ((v * 100.0).round() as u32).to_string()]))
+                .collect(),
+        ),
     ];
     for (bin, args) in players {
         if let Ok(child) = Command::new(bin)
-            .args(args)
+            .args(&args)
             .arg(&p)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -126,6 +143,12 @@ fn ring_loop(path: &Path, stop: &AtomicBool) {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// Play a bundled sound once at `volume` (0–1), in the background. `kind` is
+/// "guard_start" or "guard_done" (or any other bundled sound).
+pub fn play_bundled(kind: &str, volume: f32) {
+    let _ = spawn_player_at(&default_path(kind), Some(volume));
 }
 
 /// Play a notification: a custom file if set + present, else the bundled default.

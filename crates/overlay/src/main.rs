@@ -42,6 +42,7 @@ use detector::{classify_position, nearest_pose_deg, Detector, Tick};
 use layout::{card_size, Dashboard, Follow, ALARM, ALARM_PX, ALARM_W, BOTTOM, COUNTDOWN_PX, COUNTDOWN_W, DASH, DIST, MAIN, RAIL, TOAST_PX, TOAST_W};
 use mathx::{gravity_local, head_pose, locate_pose};
 use nemurixr_core::config::SleepPose;
+use nemurixr_core::tracking_guard::{Command as GuardCommand, Group as GuardGroup};
 use nemurixr_core::{SleepPhase, SleepPosition, SleepTrigger};
 use overlay::{posef, Hit, Input, Laser, Panel, Target};
 use toast::{Kind, Toast, Toasts};
@@ -191,6 +192,9 @@ fn run() -> Result<()> {
     let mut capture_follow = Follow::new();
     // Event-toast state: the last engine notice seq we've shown.
     let mut last_notice_seq: Option<u64> = None;
+    // Whether a button was down on the last frame (the tracking guard is told
+    // about a new press).
+    let mut controller_was_active = false;
     // The control under the laser last frame (a light haptic tick on change).
     let mut hover_prev: Option<egui::Id> = None;
     // Sleeping-pose: last reported position + a debounce candidate so boundary
@@ -313,6 +317,10 @@ fn run() -> Result<()> {
                 input.clear_grab();
                 if menu_visible {
                     ui_state.reset();
+                    // In a calibration the menu is opened for one thing: to stop it.
+                    if engine_state.tracking_guard.status.stage.is_calibrating() {
+                        ui_state.page = Page::Guard;
+                    }
                     summoned_at = Some(now);
                     dismiss_at = None;
                     last_pointed = now;
@@ -344,6 +352,17 @@ fn run() -> Result<()> {
 
         blocker.set(it.pointing_panel && link.block_game_input());
 
+        // The tracking guard gives every device back when you press a button:
+        // you are awake. A new press, not a button held down: a finger that
+        // rests on a trigger all night must not switch the guard off. The open
+        // menu doesn't count: only the game is shown the recorded poses, this
+        // overlay gets the real head and hands, so it can be pointed at anyway.
+        let pressed = controller_active && !controller_was_active;
+        controller_was_active = controller_active;
+        if pressed {
+            link.user_active();
+        }
+
         // Gravity direction in head-local space — yaw-invariant pose descriptor.
         let g_local = hmd.map(|h| gravity_local(&h.orientation));
 
@@ -374,9 +393,15 @@ fn run() -> Result<()> {
 
         // Sleeping-pose: while asleep, report which way you're lying so the engine
         // can pose the avatar. A new position must hold ~1.5s before it commits,
-        // so rolling over / boundary jitter doesn't thrash the pose.
+        // so rolling over / boundary jitter doesn't thrash the pose. While the
+        // tracking guard plays the headset's recording for the game, the real
+        // headset (which is what this overlay sees) says nothing about how you
+        // lie: it probably fell off. The avatar keeps the pose it has.
+        let head_played = engine_state.tracking_guard.status.devices.iter().any(|d| d.held && d.group == Some(GuardGroup::Head));
         if link.report_position() && phase == SleepPhase::Sleep {
-            if let Some(g) = g_local {
+            if head_played {
+                pending_position = None;
+            } else if let Some(g) = g_local {
                 let pos = classify_position(g);
                 if last_position == Some(pos) {
                     pending_position = None;
@@ -454,6 +479,25 @@ fn run() -> Result<()> {
                 }
                 // The engine validates the values against its ranges.
                 MenuAction::SetQuick(values) => link.set_quick(values),
+                MenuAction::Guard(command) => {
+                    link.tracking_guard(command);
+                    // Both start with a sound and want you lying down: get out of the way.
+                    match command {
+                        GuardCommand::Record => {
+                            dismiss_at = Some(now + DISMISS_HOLD);
+                            toasts.push(Toast::new(Kind::Info, "Recording", "After the sound, hold the pose until the second one"));
+                        }
+                        GuardCommand::Calibrate => {
+                            dismiss_at = Some(now + DISMISS_HOLD);
+                            toasts.push(Toast::new(Kind::Info, "Calibrating the tracking guard", "First sound: lie still. Second: move, then open the menu to stop"));
+                        }
+                        // The engine says what came of it.
+                        GuardCommand::Finish => dismiss_at = Some(now + DISMISS_HOLD),
+                        GuardCommand::Cancel => {}
+                    }
+                }
+                MenuAction::GuardDevice(serial, mode) => link.tracking_guard_device(serial, mode),
+                MenuAction::GuardRecording(recording) => link.tracking_guard_recording(recording),
                 MenuAction::CapturePose => capture_at = Some(now + CALIB_DELAY),
                 MenuAction::ClearPoses => {
                     cfg.sleep.detection_poses.clear();

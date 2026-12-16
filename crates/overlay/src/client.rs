@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use nemurixr_core::config::Sensitivity;
 use nemurixr_core::ipc::{Client, QuickSet};
+use nemurixr_core::tracking_guard::{Command as GuardCommand, DeviceMode as GuardDeviceMode, RecordingAction};
 use nemurixr_core::{Config, SleepPhase, SleepPosition, SleepTrigger, State};
 
 /// The sleep-detection settings the overlay needs each frame.
@@ -30,6 +31,10 @@ enum Cmd {
     SetSleepingPosition(SleepPosition),
     StopAlarm,
     SetQuick(QuickSet),
+    TrackingGuard(GuardCommand),
+    TrackingGuardDevice(String, GuardDeviceMode),
+    TrackingGuardRecording(RecordingAction),
+    UserActive,
 }
 
 struct LinkState {
@@ -121,6 +126,28 @@ impl EngineLink {
         }
     }
 
+    /// Tracking guard: record again, calibrate, or stop calibrating.
+    pub fn tracking_guard(&self, command: GuardCommand) {
+        let _ = self.tx.send(Cmd::TrackingGuard(command));
+    }
+
+    /// Tracking guard: play one device's recording always, never, or as the
+    /// guard decides, for the rest of this sleep.
+    pub fn tracking_guard_device(&self, serial: String, mode: GuardDeviceMode) {
+        let _ = self.tx.send(Cmd::TrackingGuardDevice(serial, mode));
+    }
+
+    /// Tracking guard: save, play or stop a recording.
+    pub fn tracking_guard_recording(&self, action: RecordingAction) {
+        let _ = self.tx.send(Cmd::TrackingGuardRecording(action));
+    }
+
+    /// Tell the engine the user is doing something on purpose (a button, the
+    /// open menu), so the tracking guard gives every device back.
+    pub fn user_active(&self) {
+        let _ = self.tx.send(Cmd::UserActive);
+    }
+
     /// Optimistically reflect the change locally, then queue it for the engine.
     pub fn set_phase(&self, phase: SleepPhase, trigger: SleepTrigger) {
         self.shared.lock().unwrap().state.sleep_phase = phase;
@@ -139,6 +166,18 @@ impl EngineLink {
     pub fn apply_profile(&self, i: usize) {
         self.shared.lock().unwrap().config.apply_profile(i);
         let _ = self.tx.send(Cmd::ApplyProfile(i));
+    }
+}
+
+/// Whether the link still works; a refusal from the engine is only logged.
+fn refusal_logged(r: anyhow::Result<Result<(), String>>) -> bool {
+    match r {
+        Ok(Ok(())) => true,
+        Ok(Err(why)) => {
+            log::warn!("tracking guard: {why}");
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -231,7 +270,12 @@ fn send_cmd(c: &mut Client, cmd: Cmd) -> bool {
         Cmd::ApplyProfile(i) => c.apply_profile(i),
         Cmd::SetSleepingPosition(pos) => c.set_sleeping_position(pos),
         Cmd::StopAlarm => c.stop_alarm(),
+        Cmd::UserActive => c.user_active(),
         Cmd::SetQuick(v) => return send_quick(c, v),
+        // A refusal (not asleep, no Monado that can do it) is only logged.
+        Cmd::TrackingGuard(command) => return refusal_logged(c.tracking_guard(command)),
+        Cmd::TrackingGuardDevice(serial, mode) => return refusal_logged(c.tracking_guard_device(serial, mode)),
+        Cmd::TrackingGuardRecording(action) => return refusal_logged(c.tracking_guard_recording(action)),
     };
     r.is_ok()
 }

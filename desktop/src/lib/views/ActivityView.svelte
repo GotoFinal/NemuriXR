@@ -9,6 +9,7 @@
     { id: "sleep", label: "Sleep" },
     { id: "vrchat", label: "VRChat" },
     { id: "devices", label: "Devices" },
+    { id: "tracking_guard", label: "Tracking guard" },
   ];
   const LABEL = Object.fromEntries(CATEGORIES.map((c) => [c.id, c.label])) as Record<ActivityCategory, string>;
 
@@ -79,7 +80,7 @@
 <div class="section">
   <GlassCard
     title="Activity"
-    desc="What NemuriXR did on its own: replies to invites, sleep phases, devices turned off. Kept across restarts (the last 1000)."
+    desc="What NemuriXR did on its own: replies to invites, sleep phases, devices turned off, the tracking guard. Kept across restarts (the last 1000)."
   >
     <div class="bar">
       {#each CATEGORIES as c (c.id)}

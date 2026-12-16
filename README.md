@@ -26,6 +26,7 @@ NemuriXR can notice when you're heading to sleep in VR and handles the things yo
 - **🔆 Brightness & fans**: ease the panel brightness and fan speed down as you settle in, with smooth fades. Native control for the **Bigscreen Beyond**; other Monado headsets dim through libmonado.
 - **⚡ Performance**: lower the render resolution, frame rate and optionally the refresh rate while you sleep, and put them back when you wake, through the `vrctl` helper CLI. Off by default.
 - **🔋 Low battery power-off**: while you sleep, turn off the controllers and trackers whose battery is low, so they aren't run flat overnight. Off by default.
+- **🛡️ Tracking guard**: records where your devices are when you fall asleep, and plays that back to the game for a device that slips or loses tracking, so your avatar stays lying the way you fell asleep. Off by default.
 - **🔊 Audio volume**: lower your output volume and mute your mic per phase. It finds the device VRChat is actually playing through and adjusts that one, falling back to your default device.
 - **🎮 VRChat, hands-free**:
   - Join/leave **notification sounds** and a live player count, read straight from the game log.
@@ -46,7 +47,7 @@ NemuriXR has two parts that share one configuration:
 
 - **Desktop app**: where you set everything up. It runs the automations in the background and sits in the system tray, so the VRChat and OSC features keep working.
 - **🌃 Night profiles**: some nights the door's open and your status follows the room; other nights it's whitelist only. Save each mood as a profile — a snapshot of everything that changes night to night: VRChat automations, brightness & fans, audio, schedule & detection, sleeping pose, safety net, OSC, commands — and pick tonight's with one tap in the headset, or from the Status tab. Calibrated sleep poses and connection settings stay put.
-- **In-headset overlay**: a compact dashboard you open in VR, with a nav rail, a status bar, and pages for Sleep Mode with live status, feature toggles, and sleep detection with pose calibration. The desktop app launches it for you when VR starts.
+- **In-headset overlay**: a compact dashboard you open in VR, with a nav rail, a status bar, and pages for Sleep Mode with live status, feature toggles, sleep detection with pose calibration, and the tracking guard. The desktop app launches it for you when VR starts.
 
 ## Requirements
 
@@ -54,6 +55,7 @@ NemuriXR has two parts that share one configuration:
 - **PipeWire / PulseAudio** (`pactl`) for the audio features.
 - **`vrctl`** for the Performance feature (optional).
 - A Monado with **libmonado 1.16** (`mnd_root_power_off_device`) for the low battery power-off (optional).
+- A Monado with **libmonado 1.17** (`mnd_root_set_device_pose_override`) for the tracking guard (optional).
 - A **Bigscreen Beyond** for fan control and native brightness (optional) other headsets still dim via libmonado.
 - **VRChat** via Steam/Proton for the VRChat features.
 

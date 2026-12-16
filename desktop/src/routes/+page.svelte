@@ -29,6 +29,7 @@
   import SleepDetection from "$lib/views/settings/SleepDetection.svelte";
   import Commands from "$lib/views/settings/Commands.svelte";
   import DevicePower from "$lib/views/settings/DevicePower.svelte";
+  import TrackingGuard from "$lib/views/settings/TrackingGuard.svelte";
   import General from "$lib/views/settings/General.svelte";
 
   interface Section {
@@ -70,6 +71,7 @@
         { id: "schedule", label: "Sleep Schedule" },
         { id: "detection", label: "Sleep Detection" },
         { id: "devicepower", label: "Low Battery" },
+        { id: "trackingguard", label: "Tracking Guard" },
         { id: "commands", label: "Commands" },
         { id: "account", label: "VRChat Account" },
       ],
@@ -143,6 +145,8 @@
               <SleepDetection />
             {:else if sub === "devicepower"}
               <DevicePower />
+            {:else if sub === "trackingguard"}
+              <TrackingGuard />
             {:else if sub === "commands"}
               <Commands />
             {:else}

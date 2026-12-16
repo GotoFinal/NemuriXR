@@ -354,6 +354,25 @@ pub fn choice_chip(ui: &mut egui::Ui, glyph: &str, label: &str, selected: bool, 
     resp
 }
 
+/// A pill like [`chip`] that can be tapped, as tall as a [`choice_chip`] so a
+/// laser can hit it. `lit` fills it with the accent.
+pub fn tap_chip(ui: &mut egui::Ui, glyph: &str, text: &str, lit: bool, enabled: bool) -> Response {
+    let g = ui.fonts(|f| f.layout_no_wrap(format!("{glyph}  {text}"), FontId::proportional(14.5), Color32::WHITE));
+    let size = egui::vec2(g.size().x + 32.0, 44.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    note_hover(ui, &resp);
+    let h = if enabled { hover_t(ui, &resp) } else { 0.0 };
+    let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), lit, 0.16);
+    let p = ui.painter();
+    let radius = CornerRadius::same(22);
+    let fill = theme::mix(theme::mix(theme::SURFACE_CONTAINER_HIGH, theme::HOVER, h), theme::PRIMARY, on);
+    p.rect_filled(rect, radius, fill);
+    let fg = theme::mix(theme::mix(theme::ON_SURFACE, Color32::WHITE, h), theme::ON_PRIMARY, on);
+    p.galley(Pos2::new(rect.left() + 16.0, rect.center().y - g.size().y / 2.0), g, fg);
+    resp
+}
+
 /// A square icon button (rail entries, the status bar's close).
 pub fn icon_button(ui: &mut egui::Ui, side: f32, glyph: &str, active: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(side, side), Sense::click());

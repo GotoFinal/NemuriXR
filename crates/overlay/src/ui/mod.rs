@@ -7,4 +7,4 @@ pub mod dashboard;
 pub mod widgets;
 
 pub use cards::{build_alarm, build_countdown};
-pub use dashboard::{build_bottom, build_main, build_rail, MenuAction, Page, Snapshot, UiState};
+pub use dashboard::{build_bottom, build_main, build_rail, GuardTab, MenuAction, Page, Snapshot, UiState};

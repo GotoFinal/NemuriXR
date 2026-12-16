@@ -17,6 +17,7 @@ pub enum Category {
     Sleep,
     Vrchat,
     Devices,
+    TrackingGuard,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]

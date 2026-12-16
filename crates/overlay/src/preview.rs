@@ -233,6 +233,101 @@ pub fn run(dir: &Path) -> Result<()> {
         save("main-headset-overdrive-stock-monado", &main)?;
     }
 
+    // The tracking guard page: off, watching with a device held, calibrating.
+    {
+        use nemurixr_core::tracking_guard::{DeviceKind, DeviceStatus, Group, Stage};
+        let dev = |serial: &str, kind, group, held: bool, tracked: bool, cm: f32, deg: f32| DeviceStatus {
+            serial: serial.into(),
+            kind: Some(kind),
+            group: Some(group),
+            tracked,
+            held,
+            recorded: true,
+            distance_cm: tracked.then_some(cm),
+            angle_deg: tracked.then_some(deg),
+            ..Default::default()
+        };
+        let devices = vec![
+            dev("LHR-1", DeviceKind::Headset, Group::Head, true, true, 62.0, 81.0),
+            dev("LHR-2", DeviceKind::LeftHand, Group::Hands, false, true, 4.0, 9.0),
+            dev("LHR-3", DeviceKind::RightHand, Group::Hands, false, true, 11.0, 22.0),
+            dev("LHR-4", DeviceKind::Tracker, Group::Hips, false, true, 2.0, 3.0),
+            dev("LHR-5", DeviceKind::Tracker, Group::Legs, false, false, 0.0, 0.0),
+            dev("LHR-6", DeviceKind::Tracker, Group::Legs, false, true, 6.0, 12.0),
+        ];
+        let mut devices = devices;
+        devices[4] = DeviceStatus { recorded: false, tracked_share: Some(0.0), ..devices[4].clone() };
+        devices[5] = DeviceStatus { mode: nemurixr_core::tracking_guard::DeviceMode::Always, held: true, ..devices[5].clone() };
+        let cases: [(&str, SleepPhase, Stage, Option<u32>, bool, bool, Option<&str>); 5] = [
+            ("guard-off", SleepPhase::Awake, Stage::Off, None, false, false, None),
+            ("guard-waiting", SleepPhase::Sleep, Stage::Waiting, Some(24), true, false, None),
+            ("guard-watching", SleepPhase::Sleep, Stage::Watching, None, true, true, None),
+            ("guard-calibrating", SleepPhase::Awake, Stage::CalibrateMove, None, true, false, None),
+            ("guard-unsupported", SleepPhase::Sleep, Stage::Off, None, true, false, Some("this Monado has no mnd_root_set_device_pose_override (needs the NemuriXR Monado build)")),
+        ];
+        for (name, phase, stage, left, enabled, with_devices, problem) in cases {
+            let mut state = sample_state(phase, true);
+            state.tracking_guard.status.stage = stage;
+            state.tracking_guard.status.seconds_left = left;
+            state.tracking_guard.problem = problem.map(str::to_string);
+            if with_devices {
+                state.tracking_guard.status.devices = devices.clone();
+            }
+            let mut cfg = sample_config();
+            cfg.tracking_guard.enabled = enabled;
+            cfg.tracking_guard.legs.enabled = name != "guard-watching";
+            if name != "guard-off" {
+                use nemurixr_core::config::{GuardPosition, GuardRange};
+                let range = |distance_cm, angle_deg| GuardRange { distance_cm, angle_deg };
+                cfg.tracking_guard.positions = vec![
+                    GuardPosition { name: "On my back".into(), head: range(9, 28), hands: range(31, 74), hips: range(6, 12), legs: range(22, 40), ..Default::default() },
+                    GuardPosition { name: "On my left side".into(), head: range(14, 41), hands: range(38, 90), hips: range(11, 25), legs: range(35, 62), ..Default::default() },
+                ];
+            }
+            if name == "guard-watching" {
+                use nemurixr_core::tracking_guard::RecordingInfo;
+                state.tracking_guard.status.position = Some("On my back".into());
+                let info = |id: &str, name: Option<&str>, recorded_at, devices| RecordingInfo { id: id.into(), name: name.map(str::to_string), recorded_at, devices };
+                state.tracking_guard.recordings = vec![
+                    info("saved-2", Some("Cozy on my back"), 1_796_171_647, 6),
+                    info("saved-1", Some("On my left side, 30 Nov 04:24"), 1_796_009_058, 6),
+                    info("recording-3", None, 1_796_262_749, 4),
+                    info("recording-2", None, 1_796_090_868, 6),
+                ];
+            }
+            let snap = Snapshot { phase, connected: true, clock: "02:41", hour: 2, state: &state, capture: None, fade_in: 0.0, alpha: 240 };
+            let mut st = UiState::new();
+            st.page = Page::Guard;
+            let mut changed = false;
+            let main = sh.shoot(MAIN_PX, None, |ctx| {
+                ui::build_main(ctx, &mut st, &snap, &mut cfg, &mut changed);
+            });
+            save(&format!("main-{name}"), &main)?;
+            if name == "guard-watching" {
+                for (tab, tab_name) in [(ui::GuardTab::Recordings, "recordings"), (ui::GuardTab::Limits, "limits")] {
+                    let mut tab_st = UiState::new();
+                    tab_st.page = Page::Guard;
+                    tab_st.guard_tab = tab;
+                    let mut replay_state = state.clone();
+                    replay_state.tracking_guard.status.replaying = tab == ui::GuardTab::Recordings;
+                    replay_state.tracking_guard.status.name = Some("Cozy on my back".into());
+                    let tab_snap = Snapshot { state: &replay_state, ..snap };
+                    let shot = sh.shoot(MAIN_PX, None, |ctx| {
+                        ui::build_main(ctx, &mut tab_st, &tab_snap, &mut cfg, &mut changed);
+                    });
+                    save(&format!("main-guard-{tab_name}"), &shot)?;
+                }
+            }
+            if name == "guard-watching" {
+                let rail = sh.shoot(RAIL_PX, None, |ctx| ui::build_rail(ctx, &mut st, &snap));
+                let bottom = sh.shoot(BOTTOM_PX, None, |ctx| ui::build_bottom(ctx, &mut st, &snap));
+                let path = dir.join(format!("dashboard-{name}.png"));
+                compose_dashboard(&rail, &main, &bottom).save(&path)?;
+                println!("{}", path.display());
+            }
+        }
+    }
+
     // Mid-summon: the fade must take the panel's shell with it, not just its
     // contents (a half-faded card over a fully opaque slab would pop).
     {

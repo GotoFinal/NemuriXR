@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { ActivityEntry, Config, DevicePowerOverview, Friend, InviteMessage, LoginOutcome, LoginStatus, QuickSet, ReplyCheck, ReplyTarget, SleepPhase, State } from "./types";
+import type { ActivityEntry, Config, DevicePowerOverview, Friend, GuardCommand, GuardDeviceMode, GuardRecordingAction, TrackingGuardOverview, InviteMessage, LoginOutcome, LoginStatus, QuickSet, ReplyCheck, ReplyTarget, SleepPhase, State } from "./types";
 
 export const getConfig = () => invoke<Config>("get_config");
 export const setConfig = (config: Config) => invoke("set_config", { config });
@@ -22,6 +22,18 @@ export const quickSet = (values: QuickSet) => invoke("quick_set", { values });
 export const devicePowerOverview = () => invoke<DevicePowerOverview>("device_power_overview");
 /** Turn one device off now (rejects with the reason when it can't be). */
 export const devicePowerOff = (serial: string) => invoke("device_power_off", { serial });
+/** The devices whose pose Monado can override, and whether it can at all. */
+export const trackingGuardOverview = () => invoke<TrackingGuardOverview>("tracking_guard_overview");
+/** Record again, calibrate, or stop calibrating (rejects with the reason when it can't be done). */
+export const trackingGuardCommand = (command: GuardCommand) => invoke("tracking_guard_command", { command });
+/** Play one device's recording always, never, or as the guard decides, for the rest of this sleep. */
+export const trackingGuardDeviceMode = (serial: string, mode: GuardDeviceMode) =>
+  invoke("tracking_guard_device_mode", { serial, mode });
+/** Save, play, stop, rename or delete a recording (rejects with the reason when it can't be done). */
+export const trackingGuardRecording = (recording: GuardRecordingAction) =>
+  invoke("tracking_guard_recording", { recording });
+/** Play the guard's sound at the saved volume. */
+export const trackingGuardTestSound = () => invoke("tracking_guard_test_sound");
 /** Activity entries after `since` (a `seq`), oldest first. */
 export const activityLog = (since: number) => invoke<ActivityEntry[]>("activity_log", { since });
 export const activityClear = () => invoke("activity_clear");

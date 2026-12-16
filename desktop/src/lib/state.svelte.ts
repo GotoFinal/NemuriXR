@@ -171,11 +171,28 @@ export async function stopAlarmNow() {
   }
 }
 
+// The tracking guard's calibration writes its limits and positions into the
+// engine's config: when one has run, take them over (the rest of our copy may
+// hold unsaved edits).
+let guardCalibrationSeen: number | undefined;
+async function followGuardCalibration(seq: number) {
+  if (guardCalibrationSeen === undefined) {
+    guardCalibrationSeen = seq;
+    return;
+  }
+  if (seq === guardCalibrationSeen || !app.config) return;
+  guardCalibrationSeen = seq;
+  const fresh = (await getConfig()).tracking_guard;
+  for (const g of ["head", "hands", "hips", "legs"] as const) app.config.tracking_guard[g] = fresh[g];
+  app.config.tracking_guard.positions = fresh.positions;
+}
+
 async function tick() {
   try {
     app.state = await getState();
     app.connected = true;
     if (!app.config) app.config = await getConfig();
+    await followGuardCalibration(app.state.tracking_guard.calibration_seq);
     // Cheap in-process command; keeps login state fresh (e.g. after the
     // startup session restore validates).
     app.vrchatLogin = await vrchatStatus();

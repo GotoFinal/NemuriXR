@@ -246,6 +246,117 @@ export interface DevicePowerOverview {
   detail: string | null;
   devices: PowerDevice[];
 }
+/** How far from its recording a body part's devices may be (tracking guard). */
+export interface GuardLimit {
+  enabled: boolean; // off = the devices on this body part always track
+  distance_cm: number; // 1–200
+  angle_deg: number; // 1–180
+}
+/** How far a body part may be from its recording in one calibrated position. */
+export interface GuardRange {
+  distance_cm: number; // 1–200
+  angle_deg: number; // 1–180
+}
+/** The limits calibrated for one way of lying (tracking guard). */
+export interface GuardPosition {
+  name: string;
+  /** How you lay when it was calibrated: world-down in the headset's and the hip tracker's own frame. */
+  lying: { head: [number, number, number] | null; hip: [number, number, number] | null };
+  head: GuardRange;
+  hands: GuardRange;
+  hips: GuardRange;
+  legs: GuardRange;
+}
+export type GuardGroup = "head" | "hands" | "hips" | "legs";
+export type TrackerRole = "auto" | "hips" | "legs";
+/** Tracking guard: a recorded pose for a device that slipped while asleep. Global (not in night profiles). */
+export interface TrackingGuardConfig {
+  enabled: boolean;
+  start_delay_secs: number; // sleep mode on → the sound, 0–3600
+  settle_secs: number; // the sound → the recording, 0–60
+  record_secs: number; // length of the recording, 10–600
+  sound: boolean;
+  sound_volume: number; // percent, 5–100
+  hold_after_secs: number; // out of its limits this long → its recording is played, 1–600
+  head: GuardLimit;
+  hands: GuardLimit;
+  hips: GuardLimit;
+  legs: GuardLimit;
+  release_speed_cm_s: number; // a device this fast ... 5–500
+  release_turn_deg_s: number; // ... or turning this fast ... 10–720
+  release_after_ms: number; // ... for this long gives every device back, 100–3000
+  tracker_roles: Record<string, TrackerRole>; // by serial; missing = auto
+  /** Calibrated positions; a recording goes by the closest one. head/hands/hips/legs above are the general limits. */
+  positions: GuardPosition[];
+}
+export type GuardStage =
+  | "off"
+  | "waiting"
+  | "settling"
+  | "recording"
+  | "watching"
+  | "calibrate_settle"
+  | "calibrate_reference"
+  | "calibrate_move";
+export type GuardDeviceKind = "headset" | "left_hand" | "right_hand" | "hand" | "tracker";
+/** Play a device's recording as the guard decides, always, or never (for the rest of this sleep). */
+export type GuardDeviceMode = "auto" | "always" | "never";
+/** A device while recording (every one seen) or watching (the recording's, then the others). */
+export interface GuardDeviceStatus {
+  serial: string;
+  kind: GuardDeviceKind | null;
+  group: GuardGroup | null;
+  tracked: boolean;
+  recorded: boolean; // has a part in the recording, so it can be played
+  tracked_share: number | null; // 0–1: of the recording (so far) it was tracked for
+  held: boolean; // its recording is played in its place
+  mode: GuardDeviceMode;
+  distance_cm: number | null; // from its recording right now, if tracked
+  angle_deg: number | null;
+}
+/** A recording kept on disk. name null = made when sleep mode started and not saved. */
+export interface GuardRecordingInfo {
+  id: string;
+  name: string | null;
+  recorded_at: number; // Unix seconds
+  devices: number;
+}
+export type GuardRecordingAction =
+  | { action: "save"; id: string | null; name: string }
+  | { action: "play"; id: string }
+  | { action: "stop" }
+  | { action: "rename"; id: string; name: string }
+  | { action: "delete"; id: string };
+export interface TrackingGuardState {
+  status: {
+    stage: GuardStage;
+    seconds_left: number | null;
+    recorded_at: number | null; // Unix seconds
+    position: string | null; // the calibrated position the recording goes by (null = the general limits)
+    devices: GuardDeviceStatus[];
+    replaying: boolean; // a recording the user asked for is played on all its devices
+    name: string | null; // of the recording in use, if it is a saved one
+  };
+  calibration_seq: number; // bumped when a calibration changed the limits / positions in the config
+  problem: string | null;
+  recordings: GuardRecordingInfo[]; // saved ones first, newest first
+}
+export type GuardSupport = "ready" | "not_running" | "unsupported" | "no_monado";
+/** A device whose pose Monado can override. */
+export interface GuardDevice {
+  name: string;
+  serial: string;
+  kind: GuardDeviceKind;
+  tracked: boolean;
+  group: GuardGroup; // with the saved settings (a tracker on auto: from where it is now)
+}
+export interface TrackingGuardOverview {
+  support: GuardSupport;
+  detail: string | null;
+  devices: GuardDevice[];
+}
+/** "finish" stops a calibration and keeps it, "cancel" discards it. */
+export type GuardCommand = "record" | "calibrate" | "finish" | "cancel";
 export interface Config {
   block_game_input: boolean;
   auto_launch_overlay: boolean;
@@ -262,6 +373,7 @@ export interface Config {
   performance: PerformanceConfig;
   headset: HeadsetConfig;
   device_power: DevicePowerConfig;
+  tracking_guard: TrackingGuardConfig;
   profiles: NightProfile[];
 }
 
@@ -336,6 +448,7 @@ export interface State {
   performance: PerformanceState;
   vrchat_reply_warnings: ReplyWarning[];
   quick: QuickState;
+  tracking_guard: TrackingGuardState;
 }
 
 export type ColorTempStatus = "ready" | "waiting" | "unsupported" | "no_monado";
@@ -367,7 +480,7 @@ export interface PerformanceState {
   error: string | null;
 }
 
-export type ActivityCategory = "sleep" | "vrchat" | "devices";
+export type ActivityCategory = "sleep" | "vrchat" | "devices" | "tracking_guard";
 
 /** Something an automation did, for the Activity tab. */
 export interface ActivityEntry {

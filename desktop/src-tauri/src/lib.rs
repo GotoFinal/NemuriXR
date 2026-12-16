@@ -38,6 +38,7 @@ mod script_host;
 mod script_vrchat;
 mod sound;
 mod trackers;
+mod tracking_guard;
 mod udev;
 mod update;
 mod vrchat;
@@ -89,6 +90,8 @@ pub(crate) struct Engine {
     /// Quick controls (brightness / fan / color temperature) + the libmonado
     /// color-gain connection.
     quick: quick::Quick,
+    /// What the tracking guard was asked for, for its thread's next tick.
+    guard: tracking_guard::Requests,
     /// The Activity tab's entries.
     activity: activity::Activity,
 }
@@ -119,6 +122,7 @@ impl Engine {
             sleep_started: None,
             perf: perf::Perf::spawn(),
             quick: quick::Quick::new(),
+            guard: tracking_guard::Requests::default(),
             activity: activity::Activity::load(activity::default_path()),
         }
     }
@@ -794,6 +798,8 @@ pub fn run() {
     quick::spawn_monitor(engine.clone());
     // Low battery: turn controllers / trackers off while asleep.
     device_power::spawn(engine.clone());
+    // Tracking guard: a recorded pose for a device that slipped while asleep.
+    tracking_guard::spawn(engine.clone());
 
     // VRChat account: validate any restored session in the background.
     let vrc: SharedApi = Arc::new(Mutex::new(Api::new()));
@@ -870,6 +876,26 @@ pub fn run() {
                     Ok(()) => Response::Ok,
                     Err(message) => Response::Error { message },
                 },
+                Request::TrackingGuard { command } => match tracking_guard::request(&mut g, command) {
+                    Ok(()) => Response::Ok,
+                    Err(message) => Response::Error { message },
+                },
+                Request::TrackingGuardDevice { serial, mode } => {
+                    match tracking_guard::set_device_mode(&mut g, serial, mode) {
+                        Ok(()) => Response::Ok,
+                        Err(message) => Response::Error { message },
+                    }
+                }
+                Request::TrackingGuardRecording { recording } => {
+                    match tracking_guard::recording_request(&mut g, recording) {
+                        Ok(()) => Response::Ok,
+                        Err(message) => Response::Error { message },
+                    }
+                }
+                Request::UserActive => {
+                    g.guard.user_active();
+                    Response::Ok
+                }
             }
         }, authorize) {
             log::error!("IPC server failed to start: {err:#} (the VR overlay won't be able to connect)");
@@ -907,6 +933,11 @@ pub fn run() {
             activity::activity_clear,
             device_power::device_power_overview,
             device_power::device_power_off,
+            tracking_guard::tracking_guard_overview,
+            tracking_guard::tracking_guard_command,
+            tracking_guard::tracking_guard_device_mode,
+            tracking_guard::tracking_guard_recording,
+            tracking_guard::tracking_guard_test_sound,
             vrchat_login,
             vrchat_verify_2fa,
             vrchat_logout,

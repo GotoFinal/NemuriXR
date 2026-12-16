@@ -62,6 +62,16 @@ pub enum Request {
     /// Set brightness / fan / color temperature from the quick controls. The
     /// server rejects values outside the ranges in `State::quick`.
     SetQuick { values: QuickSet },
+    /// Tracking guard: make a new recording, start or stop a calibration.
+    TrackingGuard { command: crate::tracking_guard::Command },
+    /// Tracking guard: play one device's recording always, never, or as the
+    /// guard decides, for the rest of this sleep.
+    TrackingGuardDevice { serial: String, mode: crate::tracking_guard::DeviceMode },
+    /// Tracking guard: save, play, stop, rename or delete a recording.
+    TrackingGuardRecording { recording: crate::tracking_guard::RecordingAction },
+    /// The user pressed a button in the headset: they are awake, the tracking
+    /// guard gives every device back.
+    UserActive,
 }
 
 /// A quick-controls change: each `None` channel is left as it is.
@@ -391,6 +401,46 @@ impl Client {
         self.expect_ok(&Request::StopAlarm)
     }
 
+    /// Tracking guard: record again, calibrate, or stop calibrating. The outer
+    /// error is a broken connection; the inner one the server saying why not.
+    pub fn tracking_guard(&mut self, command: crate::tracking_guard::Command) -> Result<std::result::Result<(), String>> {
+        match self.request(&Request::TrackingGuard { command })? {
+            Response::Ok => Ok(Ok(())),
+            Response::Error { message } => Ok(Err(message)),
+            _ => bail!("unexpected response"),
+        }
+    }
+
+    /// Tracking guard: set one device's mode (see `Request::TrackingGuardDevice`).
+    pub fn tracking_guard_device(
+        &mut self,
+        serial: String,
+        mode: crate::tracking_guard::DeviceMode,
+    ) -> Result<std::result::Result<(), String>> {
+        match self.request(&Request::TrackingGuardDevice { serial, mode })? {
+            Response::Ok => Ok(Ok(())),
+            Response::Error { message } => Ok(Err(message)),
+            _ => bail!("unexpected response"),
+        }
+    }
+
+    /// Tracking guard: do something with a recording (see `Request::TrackingGuardRecording`).
+    pub fn tracking_guard_recording(
+        &mut self,
+        recording: crate::tracking_guard::RecordingAction,
+    ) -> Result<std::result::Result<(), String>> {
+        match self.request(&Request::TrackingGuardRecording { recording })? {
+            Response::Ok => Ok(Ok(())),
+            Response::Error { message } => Ok(Err(message)),
+            _ => bail!("unexpected response"),
+        }
+    }
+
+    /// Tell the engine the user is doing something on purpose (see `Request::UserActive`).
+    pub fn user_active(&mut self) -> Result<()> {
+        self.expect_ok(&Request::UserActive)
+    }
+
     /// Send a quick-controls change. The outer error is a broken connection;
     /// the inner one the server refusing the values (the link stays usable).
     pub fn set_quick(&mut self, values: QuickSet) -> Result<std::result::Result<(), String>> {
@@ -443,6 +493,26 @@ mod tests {
         a.merge(QuickSet { brightness: Some(70), fan: None, color_temperature: Some(3000) });
         assert_eq!(a, QuickSet { brightness: Some(70), fan: Some(60), color_temperature: Some(3000) });
         assert!(QuickSet::default().is_empty() && !a.is_empty());
+    }
+
+    #[test]
+    fn tracking_guard_wire_format() {
+        let req: Request = serde_json::from_str(r#"{"op":"tracking_guard","command":"calibrate"}"#).unwrap();
+        assert!(matches!(req, Request::TrackingGuard { command: crate::tracking_guard::Command::Calibrate }));
+        assert!(serde_json::from_str::<Request>(r#"{"op":"tracking_guard","command":"explode"}"#).is_err());
+        assert!(matches!(serde_json::from_str::<Request>(r#"{"op":"user_active"}"#).unwrap(), Request::UserActive));
+        let req: Request =
+            serde_json::from_str(r#"{"op":"tracking_guard_device","serial":"LHR-1","mode":"always"}"#).unwrap();
+        assert!(matches!(
+            req,
+            Request::TrackingGuardDevice { serial, mode: crate::tracking_guard::DeviceMode::Always } if serial == "LHR-1"
+        ));
+        let req: Request =
+            serde_json::from_str(r#"{"op":"tracking_guard_recording","recording":{"action":"play","id":"saved-1"}}"#).unwrap();
+        assert!(matches!(
+            req,
+            Request::TrackingGuardRecording { recording: crate::tracking_guard::RecordingAction::Play { id } } if id == "saved-1"
+        ));
     }
 
     #[test]

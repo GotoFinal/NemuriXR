@@ -5,6 +5,7 @@
 //  - the rail (left): page navigation;
 //  - the main panel: Home (Sleep Mode + live status), Automations (feature
 //    switches), Detection (motion sleep detection + sleep-pose calibration),
+//    Guard (the tracking guard: switch, status, record again, calibrate),
 //    Headset (live brightness / fan / color temperature sliders), About
 //    (controls reference);
 //  - the status bar (bottom): engine link, VRChat world, phase, clock, close.
@@ -15,6 +16,10 @@ use nemurixr_core::config::{Config, PerformanceLevel, ProfileIcon, Sensitivity, 
 use nemurixr_core::ipc::QuickSet;
 use nemurixr_core::state::{ColorTempStatus, QuickState};
 use nemurixr_core::perf::PerfApplied;
+use nemurixr_core::tracking_guard::{
+    Command as GuardCommand, DeviceKind as GuardKind, DeviceMode as GuardMode, DeviceStatus as GuardDevice,
+    Group as GuardGroup, RecordingAction, Stage as GuardStage, Status as GuardStatus, RECORD_SECS,
+};
 use nemurixr_core::{SleepPhase, State};
 
 use super::widgets::{self as w, Tone};
@@ -25,6 +30,7 @@ pub enum Page {
     Home,
     Automations,
     Detection,
+    Guard,
     Headset,
     About,
 }
@@ -40,6 +46,21 @@ pub enum MenuAction {
     ApplyProfile(usize),
     /// Set brightness / fan / color temperature (the Headset page).
     SetQuick(QuickSet),
+    /// Tracking guard: record again, calibrate, or stop calibrating.
+    Guard(GuardCommand),
+    /// Tracking guard: play this device's recording always, never, or as
+    /// the guard decides.
+    GuardDevice(String, GuardMode),
+    /// Tracking guard: save, play or stop a recording.
+    GuardRecording(RecordingAction),
+}
+
+/// The tabs of the tracking guard page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GuardTab {
+    Now,
+    Recordings,
+    Limits,
 }
 
 /// The glyph a profile icon shows as.
@@ -65,11 +86,19 @@ pub struct UiState {
     clear_armed_until: f64,
     /// The status bar's close button was tapped.
     pub close_request: bool,
+    pub guard_tab: GuardTab,
 }
 
 impl UiState {
     pub fn new() -> Self {
-        Self { page: Page::Home, shown_page: Page::Home, page_at: f64::MIN, clear_armed_until: f64::MIN, close_request: false }
+        Self {
+            page: Page::Home,
+            shown_page: Page::Home,
+            page_at: f64::MIN,
+            clear_armed_until: f64::MIN,
+            close_request: false,
+            guard_tab: GuardTab::Now,
+        }
     }
 
     /// Back to Home with nothing armed — called when the dashboard is summoned.
@@ -133,6 +162,7 @@ pub fn build_main(ctx: &egui::Context, st: &mut UiState, snap: &Snapshot, cfg: &
                 Page::Home => home(ui, snap, cfg, &mut action),
                 Page::Automations => automations(ui, snap, cfg, changed),
                 Page::Detection => detection(ui, st, snap, cfg, changed, &mut action),
+                Page::Guard => guard(ui, st, snap, cfg, changed, &mut action),
                 Page::Headset => headset(ui, snap, &mut action),
                 Page::About => about(ui, snap),
             }
@@ -588,6 +618,345 @@ fn detection(ui: &mut egui::Ui, st: &mut UiState, snap: &Snapshot, cfg: &mut Con
     });
 }
 
+/// One line saying what the tracking guard is doing.
+fn guard_line(status: &GuardStatus, enabled: bool, problem: bool) -> String {
+    let left = status.seconds_left.unwrap_or(0);
+    match status.stage {
+        GuardStage::Off if enabled && problem => "Can't guard your tracking right now".into(),
+        GuardStage::Off if enabled => "Waiting for sleep mode: the recording is made when it starts".into(),
+        GuardStage::Off => "Switched off".into(),
+        GuardStage::Waiting => format!("Asleep. The sound and the recording come in {left} s"),
+        GuardStage::Settling => format!("Get comfortable: recording in {left} s"),
+        GuardStage::Recording => format!("Recording how you lie, {left} s left"),
+        GuardStage::Watching if status.replaying => match &status.name {
+            Some(name) => format!("Playing “{name}” on every device"),
+            None => "Playing a recording on every device".into(),
+        },
+        GuardStage::Watching => match status.devices.iter().filter(|d| d.held).count() {
+            0 => "Watching. Every device is where it was recorded".into(),
+            1 => "Watching. 1 device plays its recording".into(),
+            n => format!("Watching. {n} devices play their recording"),
+        },
+        GuardStage::CalibrateSettle => format!("Lie the way you sleep, it starts in {left} s"),
+        GuardStage::CalibrateReference => format!("Lie still, {left} s"),
+        GuardStage::CalibrateMove => "Now move the way that should still be allowed, then stop".into(),
+    }
+}
+
+/// What a device is called. Trackers get the end of their serial: there are
+/// usually several.
+fn guard_name(d: &GuardDevice) -> String {
+    let name = match d.kind {
+        Some(GuardKind::Headset) => "Headset",
+        Some(GuardKind::LeftHand) => "Left hand",
+        Some(GuardKind::RightHand) => "Right hand",
+        Some(GuardKind::Hand) => "Hand",
+        Some(GuardKind::Tracker) => match d.group {
+            Some(GuardGroup::Hips) => "Hip tracker",
+            Some(GuardGroup::Legs) => "Leg tracker",
+            _ => "Tracker",
+        },
+        None => "Device",
+    };
+    if d.kind != Some(GuardKind::Tracker) {
+        return name.into();
+    }
+    let tail_start = d.serial.char_indices().rev().nth(3).map_or(0, |(i, _)| i);
+    format!("{name} {}", &d.serial[tail_start..])
+}
+
+/// A device's chip: how it is doing, and what a tap sets it to next.
+fn guard_chip(d: &GuardDevice, stage: GuardStage) -> (&'static str, String) {
+    let name = guard_name(d);
+    let share = d.tracked_share.map(|s| (s * 100.0).round() as u32);
+    if stage == GuardStage::Recording {
+        let share = share.unwrap_or(0);
+        return if d.tracked {
+            (icons::RECORD, format!("{name} · tracked {share} %"))
+        } else {
+            (icons::WARNING, format!("{name} · lost, tracked {share} %"))
+        };
+    }
+    if !d.recorded {
+        return (icons::PROHIBIT, format!("{name} · not in the recording"));
+    }
+    let partly = share.filter(|s| *s < 95).map(|s| format!(" · recorded {s} %")).unwrap_or_default();
+    match d.mode {
+        GuardMode::Always => (icons::PLAY, format!("{name} · always played{partly}")),
+        GuardMode::Never => (icons::PROHIBIT, format!("{name} · never played")),
+        GuardMode::Auto if d.held => (icons::PLAY, format!("{name} · recording{partly}")),
+        GuardMode::Auto => match (d.tracked, d.distance_cm, d.angle_deg) {
+            (true, Some(cm), Some(deg)) => (icons::CHECK, format!("{name} · {cm:.0} cm, {deg:.0}°{partly}")),
+            _ => (icons::WARNING, format!("{name} · not tracked{partly}")),
+        },
+    }
+}
+
+fn next_mode(mode: GuardMode) -> GuardMode {
+    match mode {
+        GuardMode::Auto => GuardMode::Always,
+        GuardMode::Always => GuardMode::Never,
+        GuardMode::Never => GuardMode::Auto,
+    }
+}
+
+/// The tracking guard: plays how you lay for a device that slipped or lost
+/// tracking in your sleep. Three tabs: what it is doing (and each device),
+/// the recordings (length, saved ones to play), and how far is too far.
+fn guard(ui: &mut egui::Ui, st: &mut UiState, snap: &Snapshot, cfg: &mut Config, changed: &mut bool, action: &mut MenuAction) {
+    w::page_header(ui, icons::SHIELD_CHECK, "Tracking guard", "Keeps your avatar lying as you fell asleep when a tracker or the headset slips.");
+    if !snap.connected {
+        offline_strip(ui);
+    }
+    // A calibration is stopped from the Limits tab.
+    if snap.state.tracking_guard.status.stage.is_calibrating() {
+        st.guard_tab = GuardTab::Limits;
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for (tab, glyph, label) in [
+            (GuardTab::Now, icons::SHIELD_CHECK, "Now"),
+            (GuardTab::Recordings, icons::RECORD, "Recordings"),
+            (GuardTab::Limits, icons::RULER, "Limits"),
+        ] {
+            if w::choice_chip(ui, glyph, label, st.guard_tab == tab, true).clicked() {
+                st.guard_tab = tab;
+            }
+        }
+    });
+    ui.add_space(6.0);
+    match st.guard_tab {
+        GuardTab::Now => guard_now(ui, snap, cfg, changed, action),
+        GuardTab::Recordings => guard_recordings(ui, snap, cfg, changed, action),
+        GuardTab::Limits => guard_limits(ui, snap, cfg, action),
+    }
+}
+
+fn guard_now(ui: &mut egui::Ui, snap: &Snapshot, cfg: &mut Config, changed: &mut bool, action: &mut MenuAction) {
+    let live = &snap.state.tracking_guard;
+    let status = &live.status;
+    w::card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        *changed |= w::switch_row(
+            ui,
+            "Guard my tracking while I sleep",
+            "A sound, then a recording of how you lie, every time sleep mode starts",
+            &mut cfg.tracking_guard.enabled,
+            snap.connected,
+        );
+        w::divider(ui);
+        ui.label(egui::RichText::new(guard_line(status, cfg.tracking_guard.enabled, live.problem.is_some())).size(15.0).color(theme::ON_SURFACE));
+        if let Some(problem) = &live.problem {
+            ui.label(egui::RichText::new(format!("{}  {problem}", icons::WARNING)).size(13.5).color(theme::WARN));
+        }
+        if !status.devices.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                // Headset, two hands and five trackers; the desktop app lists more.
+                for d in status.devices.iter().take(8) {
+                    let (glyph, text) = guard_chip(d, status.stage);
+                    let can_set = snap.connected && status.stage == GuardStage::Watching && d.recorded;
+                    let lit = d.mode != GuardMode::Auto;
+                    if w::tap_chip(ui, glyph, &text, lit, can_set).clicked() {
+                        *action = MenuAction::GuardDevice(d.serial.clone(), next_mode(d.mode));
+                    }
+                }
+            });
+            if status.stage == GuardStage::Watching {
+                let until = if status.replaying { "until you stop playing" } else { "until you wake up" };
+                ui.label(
+                    egui::RichText::new(format!("Tap a device: always play its recording, never play it, back to automatic. Lasts {until}."))
+                        .size(13.0)
+                        .color(theme::ON_SURFACE_VAR),
+                );
+            }
+        }
+        ui.add_space(2.0);
+    });
+
+    let gap = 12.0;
+    let size = egui::vec2((ui.available_width() - gap) / 2.0, 60.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        record_button(ui, size, snap, action);
+        if status.replaying {
+            if w::wide_button(ui, size, icons::STOP, "Stop playing", "Every device tracks again", Tone::Danger, snap.connected).clicked() {
+                *action = MenuAction::GuardRecording(RecordingAction::Stop);
+            }
+        } else {
+            let can_save = snap.connected && status.stage == GuardStage::Watching;
+            if w::wide_button(ui, size, icons::FLOPPY_DISK, "Save this recording", "Play it again any time", Tone::Neutral, can_save).clicked() {
+                *action = MenuAction::GuardRecording(RecordingAction::Save { id: None, name: String::new() });
+            }
+        }
+    });
+}
+
+/// Asleep it makes the guard's recording again; awake it makes one to play later.
+fn record_button(ui: &mut egui::Ui, size: egui::Vec2, snap: &Snapshot, action: &mut MenuAction) {
+    let status = &snap.state.tracking_guard.status;
+    let label = if status.stage == GuardStage::Off { "Record now" } else { "Record again" };
+    let can = snap.connected && !status.stage.is_calibrating() && status.stage != GuardStage::Recording;
+    if w::wide_button(ui, size, icons::RECORD, label, "The sound, then hold still", Tone::Primary, can).clicked() {
+        *action = MenuAction::Guard(GuardCommand::Record);
+    }
+}
+
+/// When a recording was made, for its row.
+fn recorded_when(at: u64) -> String {
+    use chrono::TimeZone;
+    match chrono::Local.timestamp_opt(at as i64, 0).single() {
+        Some(t) => t.format("%-d %b, %H:%M").to_string(),
+        None => String::new(),
+    }
+}
+
+/// Recordings listed (saved ones first): as many as fit between the length
+/// slider and the buttons.
+const RECORDING_ROWS: usize = 3;
+
+fn guard_recordings(ui: &mut egui::Ui, snap: &Snapshot, cfg: &mut Config, changed: &mut bool, action: &mut MenuAction) {
+    let live = &snap.state.tracking_guard;
+    let status = &live.status;
+    let record = cfg.tracking_guard.record_secs.clamp(*RECORD_SECS.start(), *RECORD_SECS.end());
+    ui.spacing_mut().item_spacing.y = 10.0;
+    if let Some(v) = w::slider(
+        ui,
+        icons::TIMER,
+        "Record for",
+        record as f32,
+        *RECORD_SECS.start() as f32..=*RECORD_SECS.end() as f32,
+        5.0,
+        |v| if v >= 90.0 { format!("{:.1} min", v / 60.0) } else { format!("{v:.0} s") },
+        w::Track::Fill(theme::PRIMARY),
+        "How long each recording runs, also one made with Record now",
+        false,
+        snap.connected && !status.stage.is_calibrating(),
+    ) {
+        let v = v.round() as u32;
+        if v != cfg.tracking_guard.record_secs {
+            cfg.tracking_guard.record_secs = v;
+            *changed = true;
+        }
+    }
+
+    w::section_label(ui, "Play a recording where you are now, asleep or awake");
+    w::card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        if live.recordings.is_empty() {
+            ui.label(egui::RichText::new("No recordings yet. One is made every time sleep mode starts; save it to keep it.").size(13.5).color(theme::ON_SURFACE_VAR));
+        }
+        for (i, r) in live.recordings.iter().take(RECORDING_ROWS).enumerate() {
+            if i > 0 {
+                w::divider(ui);
+            }
+            ui.horizontal(|ui| {
+                let (title, sub) = match &r.name {
+                    Some(name) => (name.clone(), format!("{} · {} devices", recorded_when(r.recorded_at), r.devices)),
+                    None => (format!("Sleep of {}", recorded_when(r.recorded_at)), format!("{} devices · not saved", r.devices)),
+                };
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(egui::Label::new(egui::RichText::new(title).size(15.0).color(theme::ON_SURFACE)).truncate());
+                    ui.label(egui::RichText::new(sub).size(12.5).color(theme::ON_SURFACE_VAR));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if w::tap_chip(ui, icons::PLAY, "Play", false, snap.connected).clicked() {
+                        *action = MenuAction::GuardRecording(RecordingAction::Play { id: r.id.clone() });
+                    }
+                    if r.name.is_none() && w::tap_chip(ui, icons::FLOPPY_DISK, "Save", false, snap.connected).clicked() {
+                        *action = MenuAction::GuardRecording(RecordingAction::Save { id: Some(r.id.clone()), name: String::new() });
+                    }
+                });
+            });
+        }
+        ui.add_space(2.0);
+    });
+    let gap = 12.0;
+    let size = egui::vec2((ui.available_width() - gap) / 2.0, 60.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        record_button(ui, size, snap, action);
+        if status.replaying {
+            if w::wide_button(ui, size, icons::STOP, "Stop playing", "Every device tracks again", Tone::Danger, snap.connected).clicked() {
+                *action = MenuAction::GuardRecording(RecordingAction::Stop);
+            }
+        } else {
+            let newest = live.recordings.iter().max_by_key(|r| r.recorded_at);
+            let sub = newest.map(|r| recorded_when(r.recorded_at)).unwrap_or_else(|| "Nothing recorded yet".into());
+            if w::wide_button(ui, size, icons::PLAY, "Play newest", &sub, Tone::Neutral, snap.connected && newest.is_some()).clicked() {
+                if let Some(r) = newest {
+                    *action = MenuAction::GuardRecording(RecordingAction::Play { id: r.id.clone() });
+                }
+            }
+        }
+    });
+}
+
+fn guard_limits(ui: &mut egui::Ui, snap: &Snapshot, cfg: &Config, action: &mut MenuAction) {
+    let status = &snap.state.tracking_guard.status;
+    let calibrating = status.stage.is_calibrating();
+    // The limits of the position the recording goes by; else the general ones.
+    let g = &cfg.tracking_guard;
+    let position = status.position.as_ref().and_then(|name| g.positions.iter().find(|p| &p.name == name));
+    match position {
+        Some(p) => w::section_label(ui, &format!("How far is too far · {}", p.name)),
+        None => w::section_label(ui, "How far is too far"),
+    }
+    w::card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.add_space(2.0);
+        let blurb = if calibrating {
+            "After the first sound hold still for a few seconds. After the second one move, turn and shift the way that should still count as lying there, for as long as you like. Then open this menu and stop."
+        } else {
+            "A device plays its recording once it has been further from it than this for a while. Calibrate each way you lie (back, side) instead of guessing: lie that way, start, follow the sounds, stop."
+        };
+        ui.label(egui::RichText::new(blurb).size(13.5).color(theme::ON_SURFACE_VAR));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            for (name, group, general) in [
+                ("Head", GuardGroup::Head, g.head),
+                ("Hands", GuardGroup::Hands, g.hands),
+                ("Hips", GuardGroup::Hips, g.hips),
+                ("Legs", GuardGroup::Legs, g.legs),
+            ] {
+                let (cm, deg) = match position {
+                    Some(p) => (p.range(group).distance_cm, p.range(group).angle_deg),
+                    None => (general.distance_cm, general.angle_deg),
+                };
+                if general.enabled {
+                    w::chip(ui, icons::RULER, &format!("{name} {cm} cm, {deg}°"));
+                } else {
+                    w::chip(ui, icons::PROHIBIT, &format!("{name} not guarded"));
+                }
+            }
+            match g.positions.len() {
+                0 => w::chip(ui, icons::BED, "No position calibrated"),
+                1 => w::chip(ui, icons::BED, &format!("Calibrated: {}", g.positions[0].name)),
+                n => w::chip(ui, icons::BED, &format!("{n} positions calibrated")),
+            }
+        });
+        ui.add_space(2.0);
+    });
+
+    let gap = 12.0;
+    let size = egui::vec2((ui.available_width() - gap) / 2.0, 60.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        if calibrating {
+            if w::wide_button(ui, size, icons::CHECK, "Stop and save", "Keeps what was measured", Tone::Primary, snap.connected).clicked() {
+                *action = MenuAction::Guard(GuardCommand::Finish);
+            }
+            if w::wide_button(ui, size, icons::TRASH, "Discard", "Nothing changes", Tone::Danger, snap.connected).clicked() {
+                *action = MenuAction::Guard(GuardCommand::Cancel);
+            }
+        } else if w::wide_button(ui, size, icons::RULER, "Calibrate this position", "Start, move, then stop", Tone::Neutral, snap.connected).clicked() {
+            *action = MenuAction::Guard(GuardCommand::Calibrate);
+        }
+    });
+}
+
 /// Live headset controls, like OyasumiVR's quick brightness / fan / CCT
 /// sliders. The engine owns the ranges (`State::quick`) and refuses anything
 /// outside them; a change here wins over a running sleep fade for that slider
@@ -778,6 +1147,7 @@ pub fn build_rail(ctx: &egui::Context, st: &mut UiState, snap: &Snapshot) {
                     (icons::HOUSE, Page::Home),
                     (icons::SLIDERS_HORIZONTAL, Page::Automations),
                     (icons::PERSON_SIMPLE_TAI_CHI, Page::Detection),
+                    (icons::SHIELD_CHECK, Page::Guard),
                     (icons::SUN_DIM, Page::Headset),
                 ] {
                     if w::icon_button(ui, 54.0, glyph, st.page == page).clicked() {

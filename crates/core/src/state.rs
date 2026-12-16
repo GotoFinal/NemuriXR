@@ -91,6 +91,25 @@ pub struct State {
     /// The quick controls (brightness, fan, color temperature): current
     /// values and the ranges they may be set within.
     pub quick: QuickState,
+    /// The tracking guard: what it is doing, and the devices of its recording.
+    pub tracking_guard: TrackingGuardState,
+}
+
+/// The tracking guard (a recorded pose for a device that slipped while
+/// asleep), for the desktop page and the overlay.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrackingGuardState {
+    /// The stage it is in, the time left of it, and the devices.
+    pub status: crate::tracking_guard::Status,
+    /// Bumped by every calibration that changed the limits or the calibrated
+    /// positions in the config, so a UI holding a copy of the config knows to
+    /// read them again.
+    pub calibration_seq: u64,
+    /// Why it isn't doing anything although it should, in words.
+    pub problem: Option<String>,
+    /// The recordings on disk, saved ones first, newest first.
+    pub recordings: Vec<crate::tracking_guard::RecordingInfo>,
 }
 
 /// Why an automatic reply went out without its message (see

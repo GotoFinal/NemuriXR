@@ -39,6 +39,10 @@ pub struct Config {
     /// Turn controllers / trackers with a low battery off while asleep
     /// (global: not part of night profiles; desktop-only).
     pub device_power: DevicePowerConfig,
+    /// Play a recorded pose for a headset / controller / tracker that slipped
+    /// or lost tracking while asleep (global: not part of night profiles; the
+    /// overlay may flip the switch).
+    pub tracking_guard: TrackingGuardConfig,
     /// Night profiles: named bundles of the social settings (who can join you,
     /// how your status follows the room, join sounds) to pick from at bedtime.
     pub profiles: Vec<NightProfile>,
@@ -280,6 +284,158 @@ impl Default for DevicePowerConfig {
             critical_percent: crate::device_power::DEFAULT_CRITICAL_PERCENT,
             min_sleep_minutes: crate::device_power::DEFAULT_MIN_SLEEP_MINUTES,
             hold_pose: true,
+        }
+    }
+}
+
+// ---- Tracking guard (a recorded pose for a device that slipped) -----------
+
+/// Keep the avatar lying as you fell asleep. When sleep mode starts NemuriXR
+/// waits `start_delay_secs`, plays a small sound, waits `settle_secs` and
+/// records where the headset, controllers and trackers are for `record_secs`.
+/// A device that then stays further from its recording than its body part's
+/// limits for `hold_after_secs` is given its recorded movement instead, until
+/// it is back in range or any device moves fast. See `crate::tracking_guard`.
+/// Needs the NemuriXR Monado build (libmonado 1.17). Off by default.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrackingGuardConfig {
+    pub enabled: bool,
+    /// Seconds between sleep mode starting and the sound (0–3600).
+    pub start_delay_secs: u32,
+    /// Seconds between the sound and the start of the recording (0–60).
+    pub settle_secs: u32,
+    /// Length of the recording in seconds (10–600).
+    pub record_secs: u32,
+    /// Play a small sound before the recording (and a second one after it).
+    pub sound: bool,
+    /// Volume of those sounds in percent (5–100).
+    pub sound_volume: u8,
+    /// A device is given its recording once it has been out of its limits (or
+    /// untracked) for this many seconds (1–600).
+    pub hold_after_secs: u32,
+    pub head: GuardLimit,
+    pub hands: GuardLimit,
+    pub hips: GuardLimit,
+    pub legs: GuardLimit,
+    /// A device moving at least this fast (cm/s, 5–500) ...
+    pub release_speed_cm_s: u32,
+    /// ... or turning at least this fast (degrees/s, 10–720) ...
+    pub release_turn_deg_s: u32,
+    /// ... for this long (ms, 100–3000) gives every device back.
+    pub release_after_ms: u32,
+    /// Which body part a tracker is on, by serial. A tracker that isn't
+    /// listed is `Auto`.
+    pub tracker_roles: std::collections::BTreeMap<String, TrackerRole>,
+    /// Limits calibrated for the ways you lie (on your back, on a side, ...).
+    /// A recording uses the ones of the position that is closest to how you
+    /// lay in it (`Lying`); `head` / `hands` / `hips` / `legs` above are the
+    /// limits while there is none, and say which body parts are guarded at
+    /// all. Written by the calibration.
+    pub positions: Vec<GuardPosition>,
+}
+
+/// How you lie, as the devices tell it: world-down in the headset's own frame
+/// and in the hip tracker's. Which way you face changes neither. With a hip
+/// tracker the body counts for more than the head, so turning only the head
+/// while lying on the back is still lying on the back.
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lying {
+    /// The headset's tilt, if it was tracked.
+    pub head: Option<[f32; 3]>,
+    /// The hip tracker's tilt, if there is one and it was tracked. It depends
+    /// on how the tracker is worn: calibrate again after strapping it on
+    /// differently.
+    pub hip: Option<[f32; 3]>,
+}
+
+/// The limits calibrated for one way of lying.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuardPosition {
+    pub name: String,
+    /// How you lay when this was calibrated.
+    pub lying: Lying,
+    pub head: GuardRange,
+    pub hands: GuardRange,
+    pub hips: GuardRange,
+    pub legs: GuardRange,
+}
+
+impl Default for GuardPosition {
+    fn default() -> Self {
+        let r = GuardRange::default();
+        Self { name: String::new(), lying: Lying::default(), head: r, hands: r, hips: r, legs: r }
+    }
+}
+
+/// How far from its recording a body part's devices may be, in one position.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuardRange {
+    /// Centimetres (1–200).
+    pub distance_cm: u32,
+    /// Degrees turned (1–180).
+    pub angle_deg: u32,
+}
+
+impl Default for GuardRange {
+    fn default() -> Self {
+        Self { distance_cm: 20, angle_deg: 45 }
+    }
+}
+
+/// How far from its recording a body part's devices may be.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuardLimit {
+    /// Off = the devices on this body part always track.
+    pub enabled: bool,
+    /// Centimetres (1–200).
+    pub distance_cm: u32,
+    /// Degrees turned (1–180).
+    pub angle_deg: u32,
+}
+
+impl Default for GuardLimit {
+    fn default() -> Self {
+        Self { enabled: true, distance_cm: 20, angle_deg: 45 }
+    }
+}
+
+/// The body part a tracker is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackerRole {
+    /// Told from where it lies: within about a metre of the headset = hips,
+    /// further away = a leg.
+    #[default]
+    Auto,
+    Hips,
+    Legs,
+}
+
+impl Default for TrackingGuardConfig {
+    fn default() -> Self {
+        use crate::tracking_guard as g;
+        Self {
+            enabled: false,
+            start_delay_secs: g::DEFAULT_START_DELAY_SECS,
+            settle_secs: g::DEFAULT_SETTLE_SECS,
+            record_secs: g::DEFAULT_RECORD_SECS,
+            sound: true,
+            sound_volume: g::DEFAULT_SOUND_VOLUME,
+            hold_after_secs: g::DEFAULT_HOLD_AFTER_SECS,
+            head: GuardLimit { enabled: true, distance_cm: 15, angle_deg: 35 },
+            hands: GuardLimit { enabled: true, distance_cm: 25, angle_deg: 60 },
+            hips: GuardLimit { enabled: true, distance_cm: 15, angle_deg: 30 },
+            legs: GuardLimit { enabled: true, distance_cm: 25, angle_deg: 45 },
+            release_speed_cm_s: g::DEFAULT_RELEASE_SPEED_CM_S,
+            release_turn_deg_s: g::DEFAULT_RELEASE_TURN_DEG_S,
+            release_after_ms: g::DEFAULT_RELEASE_AFTER_MS,
+            tracker_roles: std::collections::BTreeMap::new(),
+            positions: Vec::new(),
         }
     }
 }
@@ -939,6 +1095,11 @@ impl Config {
         self.vrchat.auto_accept.enabled = from.vrchat.auto_accept.enabled;
         self.vrchat.join_notifications.enabled = from.vrchat.join_notifications.enabled;
         self.vrchat.status_automations.enabled = from.vrchat.status_automations.enabled;
+        self.tracking_guard.enabled = from.tracking_guard.enabled;
+        self.tracking_guard.record_secs = from.tracking_guard.record_secs.clamp(
+            *crate::tracking_guard::RECORD_SECS.start(),
+            *crate::tracking_guard::RECORD_SECS.end(),
+        );
         // Sleep-pose calibration (capture / clear), sanity-checked.
         self.sleep.detection_poses = from
             .sleep
@@ -1119,6 +1280,7 @@ impl Default for Config {
             performance: PerformanceConfig::default(),
             headset: HeadsetConfig::default(),
             device_power: DevicePowerConfig::default(),
+            tracking_guard: TrackingGuardConfig::default(),
             profiles: Vec::new(),
             scripting: crate::scripting::ScriptingConfig::default(),
         }
