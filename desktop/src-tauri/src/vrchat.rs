@@ -5,8 +5,10 @@
 // Notes from real Linux/Proton logs:
 //  - VRChat logs the LOCAL player as `OnPlayerJoined` too, so the player set
 //    already includes you (count = set size); self must be excluded from sounds.
-//  - The local user is identified from `User Authenticated: <name> (usr_…)` and
-//    `Initialized PlayerAPI "<name>" is local`.
+//  - The local user is identified from `User Authenticated: <name> (usr_…)`
+//    (older builds) or `Preforming post login checks for <name> (usr_…)` (sic,
+//    newer builds), both at login, and `Initialized PlayerAPI "<name>" is
+//    local`, which only comes after your own `OnPlayerJoined`.
 //  - Joining a world dumps everyone already present as `OnPlayerJoined` (seen ~9s
 //    after the room join), so we suppress sounds for a grace period after a room
 //    join to avoid ringing for that burst.
@@ -98,7 +100,8 @@ impl Watcher {
     }
 
     fn is_self(&self, key: &str) -> bool {
-        self.local_id.as_deref() == Some(key) || self.local_name.as_deref() == Some(key)
+        let name = self.names.get(key).map_or(key, String::as_str);
+        self.local_id.as_deref() == Some(key) || self.local_name.as_deref() == Some(name)
     }
 
     /// Other players present (excluding you).
@@ -133,9 +136,11 @@ impl Watcher {
     /// Update state from one log line; return a live notification if warranted.
     fn process_line(&mut self, line: &str) -> Option<Notify> {
         // Local user identification (outside the [Behaviour] block).
-        if let Some(i) = line.find("User Authenticated: ") {
-            self.set_local(line[i + "User Authenticated: ".len()..].trim());
-            return None;
+        for marker in ["User Authenticated: ", "post login checks for "] {
+            if let Some(i) = line.find(marker) {
+                self.set_local(line[i + marker.len()..].trim());
+                return None;
+            }
         }
         let idx = line.find("[Behaviour] ")?;
         let rest = &line[idx + "[Behaviour] ".len()..];
@@ -413,6 +418,44 @@ mod tests {
         assert_eq!(w.world.as_deref(), Some("Deep Sleep"));
         assert_eq!(w.player_count(), 2, "you + mitsukaki");
         assert_eq!(w.remote_count(), 1, "just mitsukaki");
+    }
+
+    #[test]
+    fn local_user_from_the_post_login_line() {
+        use nemurixr_scripting::{Event, Player};
+        let mut w = Watcher::default();
+        w.live = true;
+        for l in [
+            r#"2026.12.16 00:52:31 Debug      -  [Authentication - ÍÌÏÌÎÌÏÎÌÏ] Preforming post login checks for Me Myself (usr_me)"#,
+            r#"2026.12.16 03:15:06 Debug      -  [Behaviour] Joining or Creating Room: for Two"#,
+            r#"2026.12.16 03:15:17 Debug      -  [Behaviour] OnPlayerJoined Other (usr_other)"#,
+            r#"2026.12.16 03:15:17 Debug      -  [Behaviour] OnPlayerJoined Me Myself (usr_me)"#,
+        ] {
+            w.process_line(l);
+        }
+        assert_eq!(w.remote_count(), 1);
+        let p = |n: &str, id: &str, local| Player { name: n.into(), user_id: Some(id.into()), is_local: local };
+        assert_eq!(
+            w.script_events[1..],
+            [Event::PlayerJoined(p("Other", "usr_other", false)), Event::PlayerJoined(p("Me Myself", "usr_me", true))]
+        );
+    }
+
+    #[test]
+    fn local_user_by_name_when_only_the_player_api_line_names_you() {
+        let mut w = Watcher::default();
+        w.live = true;
+        for l in [
+            r#"x [Behaviour] Joining or Creating Room: Home"#,
+            r#"x [Behaviour] OnPlayerJoined Me (usr_me)"#,
+            r#"x [Behaviour] Initialized PlayerAPI "Me" is local"#,
+            r#"x [Behaviour] OnPlayerJoined Other (usr_other)"#,
+        ] {
+            w.process_line(l);
+        }
+        assert!(w.is_self("usr_me"));
+        assert!(!w.is_self("usr_other"));
+        assert_eq!(w.remote_count(), 1);
     }
 
     #[test]
