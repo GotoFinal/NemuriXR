@@ -15,6 +15,7 @@
   import PerformanceView from "$lib/views/PerformanceView.svelte";
   import OscView from "$lib/views/OscView.svelte";
   import ScriptsView from "$lib/views/ScriptsView.svelte";
+  import ActivityView from "$lib/views/ActivityView.svelte";
   import JoinNotifications from "$lib/views/vrchat/JoinNotifications.svelte";
   import AutoAccept from "$lib/views/vrchat/AutoAccept.svelte";
   import StatusAutomations from "$lib/views/vrchat/StatusAutomations.svelte";
@@ -41,6 +42,7 @@
   }
   const tabs: Tab[] = [
     { id: "status", label: "Status" },
+    { id: "activity", label: "Activity" },
     { id: "brightness", label: "Brightness" },
     { id: "audio", label: "Audio" },
     { id: "performance", label: "Performance" },
@@ -161,6 +163,8 @@
           <PerformanceView />
         {:else if active === "scripts"}
           <ScriptsView />
+        {:else if active === "activity"}
+          <ActivityView />
         {:else}
           <OscView />
         {/if}

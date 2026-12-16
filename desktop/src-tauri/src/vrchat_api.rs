@@ -155,28 +155,22 @@ impl Api {
     /// Accept an invite request by inviting the user into our instance.
     /// `message_slot` optionally attaches one of the user's invite messages;
     /// `None` sends `{instanceId}` only (see `invite_body`).
-    pub fn invite_user(&mut self, user_id: &str, instance_id: &str, message_slot: Option<u32>) -> bool {
+    pub fn invite_user(&mut self, user_id: &str, instance_id: &str, message_slot: Option<u32>) -> Result<(), String> {
         if self.user_id.is_none() {
-            return false;
+            return Err("not signed in".into());
         }
         if !self.limiter.allow("invite", 12) {
             log::warn!("VRChat: invite rate-limited, skipping");
-            return false;
+            return Err("too many invites in a short time, skipped".into());
         }
         let body = invite_body(instance_id, message_slot);
-        match self
+        let sent = self
             .client
             .post(format!("{API}/invite/{user_id}"))
             .header("Cookie", self.cookie_header())
             .json(&body)
-            .send()
-        {
-            Ok(r) => r.status().is_success(),
-            Err(e) => {
-                log::warn!("VRChat invite failed: {e}");
-                false
-            }
-        }
+            .send();
+        succeeded(sent).inspect_err(|e| log::warn!("VRChat invite failed: {e}"))
     }
 
     /// Answer an invite or invite request without accepting it
@@ -184,24 +178,18 @@ impl Api {
     /// invite request the slot is one of your `requestResponse` messages; for
     /// an invite, one of your `response` messages (see `message_kind`).
     /// `None` answers without a message (`{}`, see `response_body`).
-    pub fn respond_invite(&mut self, notification_id: &str, slot: Option<u32>) -> bool {
+    pub fn respond_invite(&mut self, notification_id: &str, slot: Option<u32>) -> Result<(), String> {
         if !self.limiter.allow("invite", 12) {
             log::warn!("VRChat: invite response rate-limited, skipping");
-            return false;
+            return Err("too many replies in a short time, skipped".into());
         }
-        match self
+        let sent = self
             .client
             .post(format!("{API}/invite/{notification_id}/response"))
             .header("Cookie", self.cookie_header())
             .json(&response_body(slot))
-            .send()
-        {
-            Ok(r) => r.status().is_success(),
-            Err(e) => {
-                log::warn!("VRChat invite response failed: {e}");
-                false
-            }
-        }
+            .send();
+        succeeded(sent).inspect_err(|e| log::warn!("VRChat invite response failed: {e}"))
     }
 
     /// A message-template list, for the editor. `kind` is "message" (invite
@@ -790,6 +778,15 @@ fn load_secret(key: &str) -> Option<String> {
 }
 
 /// Thread-safe handle managed by Tauri.
+/// `Err` with what went wrong unless the request went out and VRChat took it.
+fn succeeded(sent: reqwest::Result<Response>) -> Result<(), String> {
+    match sent {
+        Ok(r) if r.status().is_success() => Ok(()),
+        Ok(r) => Err(format!("VRChat answered {}", r.status())),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub type SharedApi = std::sync::Arc<Mutex<Api>>;
 
 #[cfg(test)]

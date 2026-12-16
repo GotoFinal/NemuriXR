@@ -366,3 +366,15 @@ export interface PerformanceState {
   /** The last vrctl problem, if any. */
   error: string | null;
 }
+
+export type ActivityCategory = "sleep" | "vrchat" | "devices";
+
+/** Something an automation did, for the Activity tab. */
+export interface ActivityEntry {
+  seq: number;
+  /** Unix seconds. */
+  at: number;
+  category: ActivityCategory;
+  level: "info" | "warning";
+  text: string;
+}

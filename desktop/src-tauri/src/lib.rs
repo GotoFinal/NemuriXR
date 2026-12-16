@@ -21,6 +21,7 @@ use nemurixr_core::state::ReplyWarning;
 use nemurixr_core::ipc::{self, Request, Response};
 use nemurixr_core::{Config, SleepPhase, SleepPosition, SleepTrigger, State};
 
+mod activity;
 mod audio;
 mod brightness;
 mod device_power;
@@ -45,6 +46,7 @@ mod vrchat_feature;
 mod vrchat_reply_slot;
 mod vrchat_sleep;
 
+use activity::{Category, Level};
 use overlay_launcher::OverlayChild;
 
 use vrchat_api::{Api, Friend, InviteMessage, LoginOutcome, LoginStatus, SharedApi};
@@ -87,6 +89,8 @@ pub(crate) struct Engine {
     /// Quick controls (brightness / fan / color temperature) + the libmonado
     /// color-gain connection.
     quick: quick::Quick,
+    /// The Activity tab's entries.
+    activity: activity::Activity,
 }
 
 impl Engine {
@@ -115,6 +119,7 @@ impl Engine {
             sleep_started: None,
             perf: perf::Perf::spawn(),
             quick: quick::Quick::new(),
+            activity: activity::Activity::load(activity::default_path()),
         }
     }
 
@@ -284,6 +289,7 @@ impl Engine {
         self.alarm = Some(sound::Alarm::start(&custom));
         self.state.alarm_active = true;
         log::info!("wake-up alarm ringing");
+        self.record(Category::Sleep, Level::Info, "Wake-up alarm rang");
     }
 
     /// Stop the wake-up alarm if it's ringing (idempotent).
@@ -294,14 +300,20 @@ impl Engine {
         self.state.alarm_active = false;
     }
 
-    fn set_phase(&mut self, phase: SleepPhase, _trigger: SleepTrigger) {
+    fn set_phase(&mut self, phase: SleepPhase, trigger: SleepTrigger) {
         let prev_phase = self.state.sleep_phase;
         if prev_phase == phase {
             return;
         }
         self.state.sleep_phase = phase;
         self.sleep_started = (phase == SleepPhase::Sleep).then(Instant::now);
-        log::info!("sleep phase -> {phase:?} ({_trigger:?})");
+        log::info!("sleep phase -> {phase:?} ({trigger:?})");
+        let how = match trigger {
+            SleepTrigger::Manual => "",
+            SleepTrigger::Schedule => " (schedule)",
+            SleepTrigger::Detection => " (sleep detected)",
+        };
+        self.record(Category::Sleep, Level::Info, format!("{prev_phase:?} → {phase:?}{how}"));
         // A genuine phase change silences any ringing wake-up alarm.
         self.stop_alarm();
         // Undo any safety-net actions when leaving sleep (however we wake).
@@ -339,7 +351,7 @@ impl Engine {
         // VRChat status (sleep status) follows the phase from the status loop
         // in `vrchat_feature`; the invite auto-reply checks the phase per
         // notification.
-        script_host::emit_phase(prev_phase, phase, _trigger);
+        script_host::emit_phase(prev_phase, phase, trigger);
     }
 
     /// Run the user's command for `phase` (via `sh -c`), if enabled and non-empty.
@@ -368,10 +380,22 @@ impl Engine {
     }
 
 
-    /// Push a transient notice for the in-headset toast (auto-accept, status…).
-    pub(crate) fn notify(&mut self, text: impl Into<String>) {
-        self.state.notice = Some(text.into());
+    /// Show `text` in the in-headset toast and keep it in the Activity tab.
+    pub(crate) fn notify(&mut self, category: Category, text: impl Into<String>) {
+        let text = text.into();
+        self.toast(text.clone());
+        self.record(category, Level::Info, text);
+    }
+
+    /// Show `text` in the in-headset toast only.
+    pub(crate) fn toast(&mut self, text: String) {
+        self.state.notice = Some(text);
         self.state.notice_seq = self.state.notice_seq.wrapping_add(1);
+    }
+
+    /// Keep `text` in the Activity tab.
+    pub(crate) fn record(&mut self, category: Category, level: Level, text: impl Into<String>) {
+        self.activity.record(category, level, text.into());
     }
 
     /// A state snapshot with the derived `overlay_running` flag filled in.
@@ -879,6 +903,8 @@ pub fn run() {
             beyond_rule_text,
             install_beyond_rule,
             quick::quick_set,
+            activity::activity_log,
+            activity::activity_clear,
             device_power::device_power_overview,
             device_power::device_power_off,
             vrchat_login,

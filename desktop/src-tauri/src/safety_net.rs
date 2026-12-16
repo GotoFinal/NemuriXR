@@ -8,6 +8,7 @@
 // skipped. What it did is recorded on the Engine so waking can revert it.
 use std::sync::{Arc, Mutex};
 
+use crate::activity::{Category, Level};
 use crate::Engine;
 
 pub fn run(engine: Arc<Mutex<Engine>>) {
@@ -37,13 +38,13 @@ fn orchestrate(engine: &Arc<Mutex<Engine>>) {
         return;
     }
     log::info!("auto-sleep safety net: evaluating");
-    let mut acted = false;
+    let mut done: Vec<&str> = Vec::new();
 
     // 1. Mute the mic device.
     if sn.mute_device {
         crate::audio::set_mic_muted(true);
         engine.lock().unwrap().safety_net_muted_device = true;
-        acted = true;
+        done.push("muted your mic");
     }
 
     // OSCQuery is only needed to read mute state / current pose.
@@ -59,7 +60,7 @@ fn orchestrate(engine: &Arc<Mutex<Engine>>) {
                 if let Some(t) = crate::osc::resolve_target(&osc_cfg, osc_target) {
                     crate::osc::voice_toggle(t);
                     engine.lock().unwrap().safety_net_muted_ingame = true;
-                    acted = true;
+                    done.push("muted you in-game");
                     log::info!("safety net: muted you in-game");
                 }
             }
@@ -84,12 +85,14 @@ fn orchestrate(engine: &Arc<Mutex<Engine>>) {
             g.safety_net_pose = true;
             let pos = g.last_position;
             g.apply_sleeping_pose(pos);
-            acted = true;
+            done.push("posed your avatar");
             log::info!("safety net: posing your avatar");
         }
     }
 
-    if acted {
-        engine.lock().unwrap().safety_net_acted = true;
+    if !done.is_empty() {
+        let mut g = engine.lock().unwrap();
+        g.safety_net_acted = true;
+        g.record(Category::Sleep, Level::Info, format!("Safety net: {}", done.join(", ")));
     }
 }

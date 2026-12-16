@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Config, DevicePowerOverview, Friend, InviteMessage, LoginOutcome, LoginStatus, QuickSet, ReplyCheck, ReplyTarget, SleepPhase, State } from "./types";
+import type { ActivityEntry, Config, DevicePowerOverview, Friend, InviteMessage, LoginOutcome, LoginStatus, QuickSet, ReplyCheck, ReplyTarget, SleepPhase, State } from "./types";
 
 export const getConfig = () => invoke<Config>("get_config");
 export const setConfig = (config: Config) => invoke("set_config", { config });
@@ -22,6 +22,9 @@ export const quickSet = (values: QuickSet) => invoke("quick_set", { values });
 export const devicePowerOverview = () => invoke<DevicePowerOverview>("device_power_overview");
 /** Turn one device off now (rejects with the reason when it can't be). */
 export const devicePowerOff = (serial: string) => invoke("device_power_off", { serial });
+/** Activity entries after `since` (a `seq`), oldest first. */
+export const activityLog = (since: number) => invoke<ActivityEntry[]>("activity_log", { since });
+export const activityClear = () => invoke("activity_clear");
 
 // Version + updates
 export interface UpdateInfo {

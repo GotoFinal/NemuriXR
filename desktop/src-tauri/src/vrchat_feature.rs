@@ -21,6 +21,7 @@ use tungstenite::Message;
 use nemurixr_core::config::{ReplySlotConfig, VrcStatus};
 use nemurixr_core::state::ReplyWarning;
 
+use crate::activity::{Category, Level};
 use crate::vrchat_api::{Api, SharedApi};
 use crate::vrchat_reply_slot::{self as reply_slot, NoSlot, Others, Plan};
 use crate::vrchat_sleep::{
@@ -150,6 +151,11 @@ fn spawn_pipeline(engine: Arc<Mutex<Engine>>, api: SharedApi) {
             }
             if auth_failed {
                 log::warn!("VRChat pipeline: session rejected; not reconnecting until you sign in again");
+                engine.lock().unwrap().record(
+                    Category::Vrchat,
+                    Level::Warning,
+                    "VRChat rejected the sign-in: invites and status changes are left alone until you sign in again",
+                );
                 rejected = Some(token);
                 backoff = RECONNECT_MIN;
                 continue;
@@ -238,7 +244,7 @@ fn respond(
     // `slotted`: for an action that went out and was meant to carry a message,
     // whether it did — `Some(why)` when it went out without one.
     let mut slotted: Option<(ReplySlotConfig, Option<NoSlot>, String)> = None;
-    let notice = {
+    let (notice, failure) = {
         let mut a = api.lock().unwrap();
         match action {
             InviteAction::Accept { instance, message } => {
@@ -246,65 +252,80 @@ fn respond(
                     Some(want) => split(resolve_slot(&mut a, want, &others)),
                     None => (None, None),
                 };
-                if a.invite_user(sender, &instance, slot) {
-                    a.hide_notification(notif_id);
-                    log::info!("auto-accepted invite request from {sender}");
-                    let bare = why.is_some();
-                    if let Some(want) = message {
-                        let lead = format!("Accepted {sender_name}'s invite request without your invite message");
-                        slotted = Some((want, why, lead));
+                match a.invite_user(sender, &instance, slot) {
+                    Ok(()) => {
+                        a.hide_notification(notif_id);
+                        log::info!("auto-accepted invite request from {sender}");
+                        let bare = why.is_some();
+                        if let Some(want) = message {
+                            let lead = format!("Accepted {sender_name}'s invite request without your invite message");
+                            slotted = Some((want, why, lead));
+                        }
+                        let notice = if bare {
+                            format!("Accepted invite from {sender_name} (without your message)")
+                        } else {
+                            format!("Accepted invite from {sender_name}")
+                        };
+                        (Some(notice), None)
                     }
-                    Some(if bare {
-                        format!("Accepted invite from {sender_name} (without your message)")
-                    } else {
-                        format!("Accepted invite from {sender_name}")
-                    })
-                } else {
-                    None
+                    Err(e) => (None, Some(format!("Couldn't accept {sender_name}'s invite request: {e}"))),
                 }
             }
             InviteAction::SleepReply(want) => {
                 let (slot, why) = split(resolve_slot(&mut a, &want, &others));
-                if a.respond_invite(notif_id, slot) {
-                    a.hide_notification(notif_id);
-                    log::info!("sleep auto-reply sent to {sender}'s {what}{}", if slot.is_none() { " without a message" } else { "" });
-                    slotted = Some((want, why, format!("Replied to {sender_name}'s {what} without a message")));
-                    Some(format!("Replied to {sender_name}'s {what} (asleep)"))
-                } else {
-                    None
+                match a.respond_invite(notif_id, slot) {
+                    Ok(()) => {
+                        a.hide_notification(notif_id);
+                        log::info!("sleep auto-reply sent to {sender}'s {what}{}", if slot.is_none() { " without a message" } else { "" });
+                        slotted = Some((want, why, format!("Replied to {sender_name}'s {what} without a message")));
+                        (Some(format!("Replied to {sender_name}'s {what} (asleep)")), None)
+                    }
+                    Err(e) => (None, Some(format!("Couldn't reply to {sender_name}'s {what}: {e}"))),
                 }
             }
             InviteAction::Decline(want) => {
                 let (slot, why) = split(resolve_slot(&mut a, &want, &others));
-                if a.respond_invite(notif_id, slot) {
-                    a.hide_notification(notif_id);
-                    log::info!("declined invite request from {sender} {}", if slot.is_none() { "without a message" } else { "with a message" });
-                    slotted = Some((want, why, format!("Declined {sender_name}'s invite request without a message")));
-                    Some(format!("Declined invite from {sender_name}"))
-                } else {
-                    None
+                match a.respond_invite(notif_id, slot) {
+                    Ok(()) => {
+                        a.hide_notification(notif_id);
+                        log::info!("declined invite request from {sender} {}", if slot.is_none() { "without a message" } else { "with a message" });
+                        slotted = Some((want, why, format!("Declined {sender_name}'s invite request without a message")));
+                        (Some(format!("Declined invite from {sender_name}")), None)
+                    }
+                    Err(e) => (None, Some(format!("Couldn't decline {sender_name}'s invite request: {e}"))),
                 }
             }
-            InviteAction::Ignore => None,
+            InviteAction::Ignore => (None, None),
         }
     };
     let mut g = engine.lock().unwrap();
+    let mut warned = false;
     match slotted {
         // Went out without its message: say why, and when a slot frees up
         // (replaces this reply type's previous warning). Signed out mid-way
         // isn't a slot problem worth a warning.
-        Some((want, Some(why), lead)) if why != NoSlot::NotSignedIn => g.set_reply_warning(ReplyWarning {
-            target: want.target,
-            message: format!("{lead}: {}", why.describe(&want)),
-            at: reply_slot::unix_now(),
-            slot_free_at: why.editable_at().map(|t| reply_slot::unix_at(t, Instant::now())),
-        }),
+        Some((want, Some(why), lead)) if why != NoSlot::NotSignedIn => {
+            let message = format!("{lead}: {}", why.describe(&want));
+            g.record(Category::Vrchat, Level::Warning, message.clone());
+            warned = true;
+            g.set_reply_warning(ReplyWarning {
+                target: want.target,
+                message,
+                at: reply_slot::unix_now(),
+                slot_free_at: why.editable_at().map(|t| reply_slot::unix_at(t, Instant::now())),
+            })
+        }
         // Went out with its message: whatever was wrong with its slot is fixed.
         Some((want, None, _)) => g.clear_reply_warning(want.target),
         _ => {}
     }
-    if let Some(msg) = notice {
-        g.notify(msg);
+    match notice {
+        Some(msg) if warned => g.toast(msg),
+        Some(msg) => g.notify(Category::Vrchat, msg),
+        None => {}
+    }
+    if let Some(text) = failure {
+        g.record(Category::Vrchat, Level::Warning, text);
     }
 }
 
@@ -390,7 +411,7 @@ fn spawn_status_automation(engine: Arc<Mutex<Engine>>, api: SharedApi) {
             if ok {
                 let text = status_notice(&push);
                 log::info!("status automation -> {text}");
-                engine.lock().unwrap().notify(text);
+                engine.lock().unwrap().notify(Category::Vrchat, text);
             }
         }
     });

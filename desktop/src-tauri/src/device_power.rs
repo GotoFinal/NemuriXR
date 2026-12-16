@@ -25,6 +25,7 @@ use nemurixr_core::config::DevicePowerConfig;
 use nemurixr_core::device_power::{charge_to_percent, DeviceKind, Reading, Watch};
 use serde::Serialize;
 
+use crate::activity::{Category, Level};
 use crate::Shared;
 
 type MndRoot = *mut c_void;
@@ -415,14 +416,26 @@ pub fn spawn(engine: Shared) {
             }
             for serial in &decisions.gave_up {
                 log::warn!("low battery power-off: {} stayed on, leaving it for this sleep", label(serial));
+                engine.lock().unwrap().record(
+                    Category::Devices,
+                    Level::Warning,
+                    format!("Low battery: {} stayed on after being turned off, left on for this sleep", label(serial)),
+                );
             }
             for serial in &decisions.power_off {
                 match power_off(serial, cfg.hold_pose) {
                     Ok(()) => {
                         log::info!("low battery power-off: turning off {}", label(serial));
-                        engine.lock().unwrap().notify(format!("Low battery: turned off {}", label(serial)));
+                        engine.lock().unwrap().notify(Category::Devices, format!("Low battery: turned off {}", label(serial)));
                     }
-                    Err(e) => log::warn!("low battery power-off: couldn't turn off {}: {e}", label(serial)),
+                    Err(e) => {
+                        log::warn!("low battery power-off: couldn't turn off {}: {e}", label(serial));
+                        engine.lock().unwrap().record(
+                            Category::Devices,
+                            Level::Warning,
+                            format!("Low battery: couldn't turn off {}: {e}", label(serial)),
+                        );
+                    }
                 }
             }
         }
