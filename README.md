@@ -1,3 +1,46 @@
+Disclaimer: This fork is part of my Linux/VR setup to make it usable compared to my old Windows setup. Most fixes are designed to only work for me and my setup and to integrate with my other forks. Use at your own risk and expect it to not work for your needs. A lot of code is AI slop mess. My goal is to clean it up, commit by commit, and push upstream so that hopefully one day I don't need to have half of KDE and the VR stack forked just to make the system usable.  
+My setup: Fedora, KDE, Nvidia. VR: BSB2. Mostly default setups.  
+You can find full details on my current VR setup here: https://github.com/GotoFinal/linux-vr-setup
+
+Many of these need my [Monado fork](https://github.com/GotoFinal/monado) (render controls, colour gain, turning devices off, pose overrides, IO modes) and work alongside my [WayVR fork](https://github.com/GotoFinal/wayvr).
+
+## List of changes
+
+### Stability
+
+- **The overlay shuts down cleanly when the desktop app quits.** It was killed with SIGKILL, which could leave the game's controller input blocked in Monado.
+- **The desktop app quits cleanly on SIGTERM, SIGINT and SIGHUP** (logout, Envision stopping its plugins), so the overlay isn't orphaned and the awake settings are restored.
+- **The safety net never presses Voice without knowing the mute state.** It toggled the mic whenever it didn't know you were muted, which unmuted you if you already were.
+- **VRChat API:** the friends list is paged slowly instead of in a tight loop, reconnects back off, and a rejected sign-in stops reconnecting until you sign in again.
+- **Recognises yourself in current VRChat logs.** VRChat changed its login line, so you counted as a remote player.
+- **The config is written through a temp file**, so an interrupted save can't reset everything to defaults.
+
+### Sleep automations
+
+- **Performance per sleep phase:** render scale, frame rate cap and refresh rate, to save GPU power while asleep.
+- **VRChat status per sleep phase**, restored on wake unless you changed it yourself, and an **automatic reply to invites while asleep**. 
+- **Low battery:** controllers and trackers that run low while asleep are turned off so they don't run flat overnight, with the game seeing their last pose.
+- **Tracking guard:** after you fall asleep, every device is recorded; a headset that slides off or a tracker that loses tracking under the blanket is given its recorded movement instead, so the avatar doesn't twitch, sink or stand up. Only the game sees the recording. 
+- **Activity tab:** just a log of what happened, like the auto invites/replies sent.
+
+### Headset
+
+- **Colour temperature and quick controls** for brightness, fan and colour temperature, on the desktop and in a new Headset page in VR.
+
+### Scripting
+
+- **Event scripts in sandboxed Luau:** react to sleep phases, world changes, players joining or leaving, avatar changes and OSC, and send OSC, chatbox messages or named commands. 
+- **Per-script settings** declared by the script and shown as a form in the Scripts tab.
+- **Avatar parameters from VRChat over OSCQuery**
+
+### Overlay and UI
+
+- **Read-only tiles on the in-VR Home page** for performance and VRChat status.
+- **The whole empty title bar drags the window.**
+- **Per-phase automations grouped in one Automations tab**
+
+---
+
 <div align="center">
 
 # 🌙 NemuriXR
