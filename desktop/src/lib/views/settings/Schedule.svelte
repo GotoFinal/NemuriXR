@@ -25,7 +25,7 @@
 
   <GlassCard
     title="Auto-Wake"
-    desc="Automatically wake at a set time, with an optional alarm. Works without auto-sleep. Brightness eases in using the wake Fade time on the Brightness tab — same as a manual wake."
+    desc="Automatically wake at a set time, with an optional alarm. Works without auto-sleep. Brightness eases in using the wake Fade time under Automations → Brightness — same as a manual wake."
   >
     <div class="rows">
       <div class="row">

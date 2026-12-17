@@ -15,7 +15,7 @@
   import PerformanceView from "$lib/views/PerformanceView.svelte";
   import OscView from "$lib/views/OscView.svelte";
   import ScriptsView from "$lib/views/ScriptsView.svelte";
-  import ActivityView from "$lib/views/ActivityView.svelte";
+  import Activity from "$lib/views/settings/Activity.svelte";
   import JoinNotifications from "$lib/views/vrchat/JoinNotifications.svelte";
   import AutoAccept from "$lib/views/vrchat/AutoAccept.svelte";
   import StatusAutomations from "$lib/views/vrchat/StatusAutomations.svelte";
@@ -28,8 +28,8 @@
   import Schedule from "$lib/views/settings/Schedule.svelte";
   import SleepDetection from "$lib/views/settings/SleepDetection.svelte";
   import Commands from "$lib/views/settings/Commands.svelte";
-  import DevicePower from "$lib/views/settings/DevicePower.svelte";
-  import TrackingGuard from "$lib/views/settings/TrackingGuard.svelte";
+  import DevicePower from "$lib/views/automations/DevicePower.svelte";
+  import TrackingGuard from "$lib/views/automations/TrackingGuard.svelte";
   import General from "$lib/views/settings/General.svelte";
 
   interface Section {
@@ -43,10 +43,17 @@
   }
   const tabs: Tab[] = [
     { id: "status", label: "Status" },
-    { id: "activity", label: "Activity" },
-    { id: "brightness", label: "Brightness" },
-    { id: "audio", label: "Audio" },
-    { id: "performance", label: "Performance" },
+    {
+      id: "automations",
+      label: "Automations",
+      sections: [
+        { id: "brightness", label: "Brightness" },
+        { id: "audio", label: "Audio" },
+        { id: "performance", label: "Performance" },
+        { id: "devicepower", label: "Low Battery" },
+        { id: "trackingguard", label: "Tracking Guard" },
+      ],
+    },
     {
       id: "vrchat",
       label: "VRChat",
@@ -70,9 +77,8 @@
         { id: "general", label: "General" },
         { id: "schedule", label: "Sleep Schedule" },
         { id: "detection", label: "Sleep Detection" },
-        { id: "devicepower", label: "Low Battery" },
-        { id: "trackingguard", label: "Tracking Guard" },
         { id: "commands", label: "Commands" },
+        { id: "activity", label: "Activity" },
         { id: "account", label: "VRChat Account" },
       ],
     },
@@ -80,11 +86,13 @@
 
   let active = $state("status");
   // Remembers the chosen sub-section per top tab.
-  let section = $state<Record<string, string>>({ vrchat: "join", settings: "general" });
+  let section = $state<Record<string, string>>({ automations: "brightness", vrchat: "join", settings: "general" });
 
   const current = $derived(tabs.find((t) => t.id === active) ?? tabs[0]);
   const sections = $derived(current.sections ?? []);
   const sub = $derived(section[active] ?? sections[0]?.id ?? "");
+  // The per-phase views lay out three columns and need more room than the cards.
+  const wide = $derived(active === "automations" && ["brightness", "audio", "performance"].includes(sub));
 
   onMount(startPolling);
   onDestroy(stopPolling);
@@ -116,8 +124,20 @@
         {/each}
       </aside>
       <div class="content">
-        <div class="section">
-          {#if active === "vrchat"}
+        <div class="section" class:wide>
+          {#if active === "automations"}
+            {#if sub === "audio"}
+              <AudioView />
+            {:else if sub === "performance"}
+              <PerformanceView />
+            {:else if sub === "devicepower"}
+              <DevicePower />
+            {:else if sub === "trackingguard"}
+              <TrackingGuard />
+            {:else}
+              <BrightnessView />
+            {/if}
+          {:else if active === "vrchat"}
             <VrchatLive />
             {#if sub === "profiles"}
               <Profiles />
@@ -143,12 +163,10 @@
               <Schedule />
             {:else if sub === "detection"}
               <SleepDetection />
-            {:else if sub === "devicepower"}
-              <DevicePower />
-            {:else if sub === "trackingguard"}
-              <TrackingGuard />
             {:else if sub === "commands"}
               <Commands />
+            {:else if sub === "activity"}
+              <Activity />
             {:else}
               <General />
             {/if}
@@ -159,16 +177,8 @@
       <div class="content">
         {#if active === "status"}
           <StatusView />
-        {:else if active === "brightness"}
-          <BrightnessView />
-        {:else if active === "audio"}
-          <AudioView />
-        {:else if active === "performance"}
-          <PerformanceView />
         {:else if active === "scripts"}
           <ScriptsView />
-        {:else if active === "activity"}
-          <ActivityView />
         {:else}
           <OscView />
         {/if}
@@ -228,5 +238,8 @@
     display: flex;
     flex-direction: column;
     gap: 18px;
+  }
+  .section.wide {
+    max-width: 1000px;
   }
 </style>

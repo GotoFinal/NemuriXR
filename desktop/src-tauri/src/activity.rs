@@ -1,5 +1,5 @@
 // What the automations did (replies sent, sleep phases, devices turned off…),
-// for the Activity tab. Kept on disk as JSON lines so a night's events are
+// for the Activity page. Kept on disk as JSON lines so a night's events are
 // still there after a restart.
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};

@@ -482,7 +482,7 @@ export interface PerformanceState {
 
 export type ActivityCategory = "sleep" | "vrchat" | "devices" | "tracking_guard";
 
-/** Something an automation did, for the Activity tab. */
+/** Something an automation did, for the Activity page. */
 export interface ActivityEntry {
   seq: number;
   /** Unix seconds. */

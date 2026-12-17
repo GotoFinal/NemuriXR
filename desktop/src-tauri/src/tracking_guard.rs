@@ -102,7 +102,7 @@ const ACTIVE_FOR: Duration = Duration::from_millis(1500);
 /// How many recordings are kept on disk.
 const KEEP_RECORDINGS: usize = 10;
 
-/// Whether poses can be overridden, for the Settings page.
+/// Whether poses can be overridden, for the desktop page.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Support {

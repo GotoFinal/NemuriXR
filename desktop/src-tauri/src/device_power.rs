@@ -11,7 +11,7 @@
 //   MND_PROPERTY_SUPPORTS_POWER_OFF_BOOL = 6, MND_PROPERTY_DEVICE_TYPE_U32 = 7
 //
 // On a Monado without them the devices and their batteries are still listed
-// (for the Settings page) and nothing is turned off.
+// (for the desktop page) and nothing is turned off.
 //
 // What the game sees of a device that is off is Monado's "hold pose when off"
 // mode (the fork's `mnd_root_set_hold_pose_when_off` / `..._get_...`): its last
@@ -56,7 +56,7 @@ const POLL: Duration = Duration::from_secs(60);
 /// How often it checks whether they may be (phase, delay, the switch).
 const TICK: Duration = Duration::from_secs(5);
 
-/// Whether devices can be turned off, for the Settings page.
+/// Whether devices can be turned off, for the desktop page.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -449,7 +449,7 @@ pub async fn device_power_overview(engine: tauri::State<'_, Shared>) -> Result<O
     Ok(overview(&cfg))
 }
 
-/// Turn one device off now (the Settings page's "Turn off" button).
+/// Turn one device off now (the Low Battery page's "Turn off" button).
 #[tauri::command]
 pub async fn device_power_off(engine: tauri::State<'_, Shared>, serial: String) -> Result<(), String> {
     let hold_pose = engine.lock().unwrap().config.device_power.hold_pose;

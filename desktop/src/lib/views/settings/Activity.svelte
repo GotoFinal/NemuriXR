@@ -77,47 +77,41 @@
   const problems = $derived(entries.filter((e) => e.level === "warning").length);
 </script>
 
-<div class="section">
-  <GlassCard
-    title="Activity"
-    desc="What NemuriXR did on its own: replies to invites, sleep phases, devices turned off, the tracking guard. Kept across restarts (the last 1000)."
-  >
-    <div class="bar">
-      {#each CATEGORIES as c (c.id)}
-        <button class="chip state-layer" class:on={category === c.id} onclick={() => (category = c.id)}>{c.label}</button>
-      {/each}
-      <span class="grow"></span>
-      <label class="problems">
-        <input type="checkbox" bind:checked={problemsOnly} />
-        Problems only{#if problems > 0}<span class="count">{problems}</span>{/if}
-      </label>
-      <button class="btn tonal state-layer small" onclick={clear} onblur={() => (clearArmed = false)}>
-        {clearArmed ? "Clear everything?" : "Clear"}
-      </button>
-    </div>
-    {#if err}<p class="err">{err}</p>{/if}
-    {#each days as day (day.label)}
-      <h4 class="day">{day.label}</h4>
-      <div class="rows">
-        {#each day.rows as { e, when } (e.seq)}
-          <div class="row" class:warning={e.level === "warning"}>
-            <span class="ts">{time(when)}</span>
-            <span class="cat">{LABEL[e.category]}</span>
-            <span class="tx">{e.text}</span>
-          </div>
-        {/each}
-      </div>
-    {:else}
-      <p class="empty">{entries.length ? "Nothing matches." : "Nothing yet."}</p>
+<GlassCard
+  title="Activity"
+  desc="What NemuriXR did on its own: replies to invites, sleep phases, devices turned off, the tracking guard. Kept across restarts (the last 1000)."
+>
+  <div class="bar">
+    {#each CATEGORIES as c (c.id)}
+      <button class="chip state-layer" class:on={category === c.id} onclick={() => (category = c.id)}>{c.label}</button>
     {/each}
-  </GlassCard>
-</div>
+    <span class="grow"></span>
+    <label class="problems">
+      <input type="checkbox" bind:checked={problemsOnly} />
+      Problems only{#if problems > 0}<span class="count">{problems}</span>{/if}
+    </label>
+    <button class="btn tonal state-layer small" onclick={clear} onblur={() => (clearArmed = false)}>
+      {clearArmed ? "Clear everything?" : "Clear"}
+    </button>
+  </div>
+  {#if err}<p class="err">{err}</p>{/if}
+  {#each days as day (day.label)}
+    <h4 class="day">{day.label}</h4>
+    <div class="rows">
+      {#each day.rows as { e, when } (e.seq)}
+        <div class="row" class:warning={e.level === "warning"}>
+          <span class="ts">{time(when)}</span>
+          <span class="cat">{LABEL[e.category]}</span>
+          <span class="tx">{e.text}</span>
+        </div>
+      {/each}
+    </div>
+  {:else}
+    <p class="empty">{entries.length ? "Nothing matches." : "Nothing yet."}</p>
+  {/each}
+</GlassCard>
 
 <style>
-  .section {
-    max-width: 860px;
-    margin: 0 auto;
-  }
   .bar {
     display: flex;
     flex-wrap: wrap;

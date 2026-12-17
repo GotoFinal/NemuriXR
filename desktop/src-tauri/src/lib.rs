@@ -92,7 +92,7 @@ pub(crate) struct Engine {
     quick: quick::Quick,
     /// What the tracking guard was asked for, for its thread's next tick.
     guard: tracking_guard::Requests,
-    /// The Activity tab's entries.
+    /// The Activity page's entries.
     activity: activity::Activity,
 }
 
@@ -384,7 +384,7 @@ impl Engine {
     }
 
 
-    /// Show `text` in the in-headset toast and keep it in the Activity tab.
+    /// Show `text` in the in-headset toast and keep it on the Activity page.
     pub(crate) fn notify(&mut self, category: Category, text: impl Into<String>) {
         let text = text.into();
         self.toast(text.clone());
@@ -397,7 +397,7 @@ impl Engine {
         self.state.notice_seq = self.state.notice_seq.wrapping_add(1);
     }
 
-    /// Keep `text` in the Activity tab.
+    /// Keep `text` on the Activity page.
     pub(crate) fn record(&mut self, category: Category, level: Level, text: impl Into<String>) {
         self.activity.record(category, level, text.into());
     }

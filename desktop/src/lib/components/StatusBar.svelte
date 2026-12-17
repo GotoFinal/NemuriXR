@@ -43,7 +43,7 @@
   <div class="spacer"></div>
 
   {#if perfError}
-    <button class="item state-layer perf-err" title={perfError} onclick={() => goTo("performance")}>
+    <button class="item state-layer perf-err" title={perfError} onclick={() => goTo("automations", "performance")}>
       <span class="dot warn"></span>
       Performance: vrctl problem
     </button>
